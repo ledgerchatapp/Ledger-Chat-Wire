@@ -1,17 +1,18 @@
 //! The engine inside a worker of a web page.
 //!
-//! Bytes in, bytes out: requests, answers and news go to `lib/wire`, which has the connection. Nothing here knows what
-//! a server is, except in the laboratory (`lab`).
+//! It is `wire-app` with a database in the page's private files. `lib/wire/worker.ts` runs it and has the connection.
+//! Nothing here knows what a server is, except in the laboratory (`lab`).
 #![cfg(target_arch = "wasm32")]
 
 #[cfg(feature = "lab")]
 mod lab;
 
+use rsqlite_vfs::VfsFilesManager;
 use rusqlite::{Connection, OpenFlags};
 use sqlite_wasm_vfs::sahpool::{install, OpfsSAHPoolCfgBuilder, OpfsSAHPoolUtil};
 use wasm_bindgen::prelude::*;
-use wire_core::{Engine, Setup};
-use wire_types::*;
+use wire_app::App;
+use wire_types::hex;
 use zeroize::Zeroizing;
 
 const VFS: &str = "wire";
@@ -69,6 +70,13 @@ impl Disk {
         }
         Ok(Self { pool })
     }
+    /// Throws a database away. For one whose key is lost: nobody can open it any more.
+    pub fn forget(&self, name: &str) -> Result<(), JsError> {
+        for file in [name.to_owned(), format!("{name}-journal")] {
+            self.pool.remove(&file).map_err(|e| fail(format!("{e:?}")))?;
+        }
+        Ok(())
+    }
     /// How many files there is room for. Each database needs two while it writes.
     pub fn room(&self) -> usize {
         self.pool.capacity()
@@ -88,76 +96,48 @@ impl Disk {
     }
 }
 
-/// A device that its account may not have let in yet.
+/// One device of one person (`wire-app`), over its encrypted database.
 #[wasm_bindgen]
-pub struct NewDevice {
-    setup: Setup,
+pub struct Wire {
+    app: App,
 }
 
 #[wasm_bindgen]
-impl NewDevice {
+impl Wire {
     #[wasm_bindgen(constructor)]
-    pub fn new(disk: &Disk, name: &str, key: &[u8]) -> Result<NewDevice, JsError> {
-        Ok(Self { setup: Setup::open(disk.database(name, key)?, random).map_err(fail)? })
-    }
-    pub fn id(&self) -> Vec<u8> {
-        self.setup.device().0.to_vec()
-    }
-    /// The text that the person signs. `chain` is what the account has said before, as the server gives it.
-    pub fn text(&self, address: &[u8], chain: &[u8], now_ms: f64) -> Result<String, JsError> {
-        Ok(self.statement(address, chain, now_ms)?.0.text())
-    }
-    fn statement(&self, address: &[u8], chain: &[u8], now_ms: f64) -> Result<(Statement, Chain), JsError> {
-        let chain = if chain.is_empty() { Chain::default() } else { Chain::from_bytes(chain).map_err(fail)? };
+    pub fn new(disk: &Disk, name: &str, key: &[u8], address: &[u8]) -> Result<Wire, JsError> {
         let address = fixed(address, "an address has 20 bytes")?;
-        Ok((self.setup.statement(address, &chain.0, now_ms as u64).map_err(fail)?, chain))
+        Ok(Self { app: App::open(disk.database(name, key)?, address, random).map_err(fail)? })
     }
-    /// With the signature of that same text, the device is in.
-    pub fn admit(self, address: &[u8], chain: &[u8], now_ms: f64, signature: &[u8]) -> Result<Device, JsError> {
-        let (statement, mut chain) = self.statement(address, chain, now_ms)?;
-        chain.0.push(SignedStatement { statement, signature: fixed(signature, "a signature has 65 bytes")? });
-        Ok(Device { engine: self.setup.admit(&chain.0).map_err(fail)? })
+    /// A socket is open. This is the token of the web app for it.
+    pub fn opened(&mut self, token: String) {
+        self.app.opened(token.into_bytes());
     }
-    /// A device that was let in before, or nothing.
-    pub fn start(self) -> Result<Option<Device>, JsError> {
-        Ok(self.setup.start().map_err(fail)?.ok().map(|engine| Device { engine }))
+    pub fn closed(&mut self) {
+        self.app.closed();
     }
-}
-
-#[wasm_bindgen]
-pub struct Device {
-    engine: Engine,
-}
-
-#[wasm_bindgen]
-impl Device {
-    pub fn account(&self) -> Vec<u8> {
-        self.engine.me().account.0.to_vec()
+    pub fn received(&mut self, bytes: &[u8], now_ms: f64) -> Result<(), JsError> {
+        self.app.received(bytes, now_ms as u64).map_err(fail)
     }
-    /// The answer to the greeting of the server.
-    pub fn auth(&self, hello: &[u8], token: Vec<u8>) -> Result<Vec<u8>, JsError> {
-        let hello = Hello::from_bytes(hello).map_err(fail)?;
-        Ok(Auth::new(self.engine.device_key(), &hello, token).to_bytes())
+    /// What has to be sent now, in order.
+    pub fn outgoing(&mut self, now_ms: f64) -> Result<Vec<js_sys::Uint8Array>, JsError> {
+        let all = self.app.outgoing(now_ms as u64).map_err(fail)?;
+        Ok(all.iter().map(|b| js_sys::Uint8Array::from(b.as_slice())).collect())
     }
-    pub fn connected(&mut self) {
-        self.engine.connected();
+    #[wasm_bindgen(js_name = wakeAt)]
+    pub fn wake_at(&self) -> Option<f64> {
+        self.app.wake_at().map(|t| t as f64)
     }
-    pub fn heard(&mut self, push: &[u8]) -> Result<(), JsError> {
-        self.engine.heard(&Push::from_bytes(push).map_err(fail)?).map_err(fail)
+    /// A list in JSON.
+    pub fn news(&mut self) -> String {
+        serde_json::Value::Array(self.app.news()).to_string()
     }
-    pub fn next(&mut self, now_ms: f64) -> Result<Option<Vec<u8>>, JsError> {
-        Ok(self.engine.next_request(now_ms as u64).map_err(fail)?.map(|r| r.to_bytes()))
+    pub fn signed(&mut self, signature: &[u8], at: f64) -> Result<(), JsError> {
+        self.app.signed(signature, at as u64).map_err(fail)
     }
-    pub fn answer(&mut self, request: &[u8], response: &[u8], now_ms: f64) -> Result<(), JsError> {
-        let (r, a) = (Request::from_bytes(request).map_err(fail)?, Response::from_bytes(response).map_err(fail)?);
-        self.engine.handle(&r, a, now_ms as u64).map_err(fail)
-    }
-    #[wasm_bindgen(js_name = openPrivate)]
-    pub fn open_private(&mut self, account: &[u8]) -> Result<Vec<u8>, JsError> {
-        Ok(self.engine.open_dm(AccountId(fixed(account, "an account has 32 bytes")?)).map_err(fail)?.0.to_vec())
-    }
-    pub fn send(&mut self, group: &[u8], kind: u16, body: &[u8], now_ms: f64) -> Result<Vec<u8>, JsError> {
-        let group = GroupId(fixed(group, "a group has 32 bytes")?);
-        Ok(self.engine.send(group, kind, body, now_ms as u64).map_err(fail)?.to_vec())
+    /// A question or an order, with what it takes and what it gives in JSON.
+    pub fn call(&mut self, name: &str, args: &str, now_ms: f64) -> Result<String, JsError> {
+        let args = serde_json::from_str(args).map_err(fail)?;
+        self.app.call(name, &args, now_ms as u64).map(|v| v.to_string()).map_err(fail)
     }
 }
