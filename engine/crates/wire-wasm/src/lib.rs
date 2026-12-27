@@ -120,7 +120,7 @@ impl NewDevice {
     }
     /// A device that was let in before, or nothing.
     pub fn start(self) -> Result<Option<Device>, JsError> {
-        Ok(self.setup.start().map_err(fail)?.map(|engine| Device { engine }))
+        Ok(self.setup.start().map_err(fail)?.ok().map(|engine| Device { engine }))
     }
 }
 

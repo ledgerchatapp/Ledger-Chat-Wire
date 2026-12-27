@@ -166,6 +166,12 @@ impl Service {
     fn said(&self, tx: &mut dyn Tx, s: &SignedStatement, notices: &mut Vec<Notice>) -> Done<()> {
         let account = s.account();
         tx.append_statement(account, s)?;
+        // The person's other devices hear at once that there is a new one, or one less.
+        for d in Devices::from_chain(account, &tx.chain(account)?).map_err(malformed)?.active {
+            if d != s.statement.device {
+                notices.push((d, Push::Account(account)));
+            }
+        }
         if !s.statement.admit {
             for (g, _) in tx.groups_of(account)? {
                 let there = tx.seats(g.group)?;

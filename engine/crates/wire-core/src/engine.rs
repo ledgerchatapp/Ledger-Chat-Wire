@@ -25,6 +25,11 @@ pub struct Setup {
     key: SigningKey,
     random: Random,
 }
+impl std::fmt::Debug for Setup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a device that is not in its account")
+    }
+}
 impl Setup {
     /// The key of this device is made the first time and stays in its database.
     pub fn open(mut db: Connection, mut random: impl FnMut(&mut [u8]) + Send + 'static) -> Res<Self> {
@@ -62,15 +67,20 @@ impl Setup {
             return Err(Error::No("the account did not let this device in"));
         }
         db::set_meta(&self.db, "chain", &List::<_, MAX_CHAIN>(chain.to_vec()).to_bytes())?;
-        self.start()?.ok_or(Error::No("the account did not let this device in"))
+        self.start()?.map_err(|_| Error::No("the account did not let this device in"))
     }
-    /// A device that was let in before.
-    pub fn start(self) -> Res<Option<Engine>> {
-        let Some(chain) = db::get_meta(&self.db, "chain")? else { return Ok(None) };
+    /// The answer to the greeting of a server, before the account has let this device in.
+    pub fn auth(&self, hello: &Hello, token: Vec<u8>) -> Auth {
+        Auth::new(&self.key, hello, token)
+    }
+    /// A device that was let in before; or itself, if it was not.
+    #[allow(clippy::result_large_err)]
+    pub fn start(self) -> Res<Result<Engine, Self>> {
+        let Some(chain) = db::get_meta(&self.db, "chain")? else { return Ok(Err(self)) };
         let chain = Chain::from_bytes(&chain).map_err(|_| Error::No("a chain that cannot be read"))?.0;
         let device = self.device();
         let Some(admission) = chain.iter().find(|s| s.statement.admit && s.statement.device == device).cloned() else {
-            return Ok(None);
+            return Ok(Err(self));
         };
         let me = Me { key: self.key, member: Member { account: admission.account(), device }, admission };
         let tools = Tools {
@@ -94,7 +104,7 @@ impl Setup {
             unknown: 0,
         };
         e.connected();
-        Ok(Some(e))
+        Ok(Ok(e))
     }
 }
 
@@ -225,10 +235,21 @@ fn clean(db: &Connection) -> Res<&Connection> {
 
 /// Puts a message where it waits for its turn.
 fn write(db: &Connection, t: &mut Tools, group: GroupId, kind: u16, body: &[u8], now_ms: u64) -> Res<MessageId> {
+    let id = t.random();
+    write_as(db, t, group, id, kind, body, now_ms)
+}
+fn write_as(
+    db: &Connection,
+    t: &mut Tools,
+    group: GroupId,
+    id: MessageId,
+    kind: u16,
+    body: &[u8],
+    now_ms: u64,
+) -> Res<MessageId> {
     let row = db::group(db, group)?
         .filter(|r| !matches!(r.state, State::Out | State::Halted))
         .ok_or(Error::No("writing where one is not"))?;
-    let id: MessageId = t.random();
     let q = "UPDATE grp SET counter = counter + 1 WHERE id = ?1 RETURNING counter";
     let counter: u64 = db.query_row(q, [&row.id.0], |r| r.get(0))?;
     let c = Content { id, counter, sent_at: now_ms, kind, body: Blob(body.to_vec()) };
@@ -364,10 +385,21 @@ impl Engine {
     }
 
     pub fn send(&mut self, group: GroupId, kind: u16, body: &[u8], now_ms: u64) -> Res<MessageId> {
+        let id = self.tools.random();
+        self.send_as(group, id, kind, body, now_ms)
+    }
+    /// The same with a name given by whoever sends: asked again after a failure, it is still one message.
+    pub fn send_as(&mut self, group: GroupId, id: MessageId, kind: u16, body: &[u8], now_ms: u64) -> Res<MessageId> {
         if body.len() > MAX_BODY {
             return Err(Error::No("a message this long"));
         }
-        self.step(|db, t| write(db, t, group, kind, body, now_ms))
+        self.step(|db, t| {
+            let q = "SELECT EXISTS(SELECT 1 FROM message WHERE grp = ?1 AND device = ?2 AND id = ?3)";
+            if db.query_row(q, params![group.0, t.me.member.device.0, id], |r| r.get(0))? {
+                return Ok(id);
+            }
+            write_as(db, t, group, id, kind, body, now_ms)
+        })
     }
 
     pub fn put_out(&mut self, group: GroupId, who: AccountId) -> Res<()> {
@@ -1006,6 +1038,7 @@ impl Engine {
     }
 
     fn opened(&mut self, g: GroupId, name: MessageId, r: &Response, now_ms: u64) -> Res<()> {
+        self.tools.news.push(News::Group(g));
         self.step(|db, t| match r {
             Response::Accepted(_) => {
                 db::drop_pending(db, g)?;
@@ -1027,6 +1060,7 @@ impl Engine {
     }
 
     fn come_in(&mut self, i: &JoinInfo) -> Res<()> {
+        self.tools.news.push(News::Group(i.group));
         match self.step(|db, t| t.come_in(db, i)) {
             Err(e @ Error::Db(_)) => Err(e),
             Err(Error::Rule(Deny::Banned)) => self.step(|db, _| {

@@ -834,7 +834,11 @@ impl World {
                 w == "this device was not let in"
                     || w == "a change that could not be made"
                     || w == "a group that is not there"
-                    || self.counts.restored > 0 && w == "the server went back to an older copy of itself"
+                    // A commit whose answer got lost is sent again to the server that forgot it, with the same welcome, and
+                    // whoever it was for had already used it.
+                    || self.counts.restored > 0
+                        && (w == "the server went back to an older copy of itself"
+                            || w == "a welcome that could not be opened")
             };
             if let Some(t) = bad.iter().find(|t| !expected(&t.what)) {
                 return Err(format!("trouble without a cause: {t:?}"));

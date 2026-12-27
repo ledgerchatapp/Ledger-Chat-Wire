@@ -114,7 +114,7 @@ pub async fn lab(folder: String) -> Result<String, JsError> {
         .map_err(fail)?
         .start()
         .map_err(fail)?
-        .ok_or(fail("it forgot"))?;
+        .map_err(|_| fail("it forgot"))?;
     let reopened = clock() - t;
     let kept = again.messages(g, None, 1000).map_err(fail)?.len();
     drop(again.close());

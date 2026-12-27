@@ -166,6 +166,7 @@ impl Tools {
         Ok((g.epoch().as_u64(), g.epoch_authenticator().as_slice().to_vec()))
     }
     pub fn forget(&mut self, db: &Connection, id: GroupId) -> Res<()> {
+        self.news.push(News::Group(id));
         let p = Provider::new(&self.crypto, db);
         if let Ok(g) = Self::load(&mut self.live, &p, id) {
             g.delete(p.storage()).map_err(Error::Db)?;
@@ -205,7 +206,9 @@ impl Tools {
         let group_info = Blob(bytes(&g.export_group_info(p.crypto(), &self.me, false).map_err(mls)?)?);
         let tree = Blob(bytes(&g.export_ratchet_tree())?);
         self.live.insert(id, g);
+        self.news.push(News::Group(id));
         db::put_group(db, id, State::Opening, 0)?;
+        db.execute("UPDATE grp SET policy = ?1 WHERE id = ?2", params![policy.to_bytes(), id.0])?;
         let request = Request::CreateGroup(CreateGroup { group: id, group_info, tree, nonce: policy.nonce });
         db::put_pending(db, id, [0; 16], &request, None).map(|()| id)
     }
@@ -557,6 +560,7 @@ impl Tools {
     /// `people_changed`: what was closed before and has not come in the log never will. The server refuses it from this
     /// commit on, and everything it took earlier is behind this point of the log.
     pub fn settle(&mut self, db: &Connection, id: GroupId, people_changed: bool) -> Res<()> {
+        self.news.push(News::Group(id));
         let policy = self.policy(db, id)?;
         let (epoch, _) = self.fingerprint(db, id)?;
         db::unseal(db, id, if people_changed { epoch } else { epoch.saturating_sub(PAST_EPOCHS as u64) })?;
