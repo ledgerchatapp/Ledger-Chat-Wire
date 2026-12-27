@@ -105,7 +105,7 @@ impl Service {
             Request::Fetch(f) => {
                 let seat = tx.seat(f.group, device)?.ok_or(Refusal::NotFound)?;
                 let last = seat.until.unwrap_or(u64::MAX);
-                let mut entries = tx.read(f.group, f.after.max(seat.from), last, MAX_ENTRIES + 1)?;
+                let mut entries = tx.read(f.group, device, f.after.max(seat.from), last, MAX_ENTRIES + 1)?;
                 let more = entries.len() > MAX_ENTRIES;
                 entries.truncate(MAX_ENTRIES);
                 Response::Entries(Entries { group: f.group, entries: List(entries), more })
@@ -267,13 +267,9 @@ impl Service {
         notices: &mut Vec<Notice>,
     ) -> Done<Response> {
         let mut row = self.visible(tx, c.group, me, true)?;
-        if let Some((seq, by)) = tx.find(c.group, c.id)? {
+        if let Some(seq) = tx.find(c.group, me.device, c.id)? {
             // The answer got lost the first time.
-            return if by == me.device {
-                Ok(Response::Accepted(Accepted { group: c.group, seq }))
-            } else {
-                Err(Refusal::Malformed.into())
-            };
+            return Ok(Response::Accepted(Accepted { group: c.group, seq }));
         }
         let message = MlsMessageIn::tls_deserialize_exact_bytes(&c.commit.0).map_err(malformed)?;
         let message = message.try_into_protocol_message().map_err(malformed)?;
@@ -340,6 +336,7 @@ impl Service {
             seq: row.last_seq,
             accepted_at: now_ms,
             is_commit: true,
+            yours: true,
             id: c.id,
             bytes: Blob(c.commit.0.clone()),
         };
@@ -411,16 +408,10 @@ impl Service {
         }
         let (before, mut seqs, mut stopped) = (row.last_seq, Vec::new(), None);
         for m in p.messages.0 {
-            match tx.find(p.group, m.id)? {
-                Some((seq, by)) if by == me.device => {
-                    seqs.push(seq);
-                    continue;
-                }
-                Some(_) => {
-                    stopped = Some(Refusal::Malformed);
-                    break;
-                }
-                None => {}
+            // First this and then the epoch: one that was taken, and whose answer got lost, is not refused for being old.
+            if let Some(seq) = tx.find(p.group, me.device, m.id)? {
+                seqs.push(seq);
+                continue;
             }
             if let Err(why) = check_sealed(&row, &m.bytes.0) {
                 stopped = Some(why);
@@ -428,8 +419,14 @@ impl Service {
             }
             row.last_seq += 1;
             seqs.push(row.last_seq);
-            let entry =
-                Entry { seq: row.last_seq, accepted_at: now_ms, is_commit: false, id: m.id, bytes: Blob(m.bytes.0) };
+            let entry = Entry {
+                seq: row.last_seq,
+                accepted_at: now_ms,
+                is_commit: false,
+                yours: true,
+                id: m.id,
+                bytes: Blob(m.bytes.0),
+            };
             tx.append(p.group, me.device, &entry)?;
         }
         if row.last_seq > before {

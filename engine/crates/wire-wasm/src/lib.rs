@@ -12,6 +12,7 @@ use sqlite_wasm_vfs::sahpool::{install, OpfsSAHPoolCfgBuilder, OpfsSAHPoolUtil};
 use wasm_bindgen::prelude::*;
 use wire_core::{Engine, Setup};
 use wire_types::*;
+use zeroize::Zeroizing;
 
 const VFS: &str = "wire";
 const CIPHERED: &str = "multipleciphers-wire";
@@ -26,6 +27,23 @@ fn random(out: &mut [u8]) {
     // Without good randomness there is no engine: it stops here and not later, with weak keys.
     if getrandom::fill(out).is_err() {
         wasm_bindgen::throw_str("this browser gives no randomness");
+    }
+}
+
+/// Hands over the key as it is, without the derivation meant for passwords: `raw:` and its 64 digits. With any other length
+/// SQLite3 Multiple Ciphers 2.6.1 takes the text for a password and says nothing (docs/wire/STATUS.md), so it is checked here.
+#[allow(unsafe_code)]
+fn unlock(db: &Connection, key: &[u8]) -> Result<(), JsError> {
+    let key = Zeroizing::new(fixed::<32>(key, "the key of the database has 32 bytes")?);
+    let text = Zeroizing::new(format!("raw:{}", *Zeroizing::new(hex(&*key))));
+    // SAFETY: `db` is open through the call, the pointer and the length are those of `text`, and SQLite copies what it needs.
+    let code = unsafe {
+        sqlite_wasm_rs::sqlite3_key(db.handle().cast(), text.as_ptr().cast(), text.len() as core::ffi::c_int)
+    };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(fail(format!("the key was refused ({code})")))
     }
 }
 
@@ -58,11 +76,9 @@ impl Disk {
 
     /// Opens the database of an account, whole behind `key` (32 bytes): text, names and the keys of the groups.
     pub(crate) fn database(&self, name: &str, key: &[u8]) -> Result<Connection, JsError> {
-        let key: [u8; 32] = fixed(key, "the key of the database has 32 bytes")?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         let db = Connection::open_with_flags_and_vfs(name, flags, CIPHERED).map_err(fail)?;
-        // The key is already random: it goes in as it is, without stretching it as if it were a password.
-        db.execute_batch(&format!("PRAGMA cipher = 'chacha20'; PRAGMA key = 'raw:{}';", hex(&key))).map_err(fail)?;
+        unlock(&db, key)?;
         db.execute_batch("PRAGMA journal_mode = TRUNCATE; PRAGMA synchronous = FULL; PRAGMA temp_store = MEMORY;")
             .map_err(fail)?;
         // With another key this is where it is seen.

@@ -58,6 +58,9 @@ wire_struct! {
         pub accepted_at: u64,
         /// True for a commit, false for a message.
         pub is_commit: bool,
+        /// Whether the device that asks is the one that sent it, as the server saw it. Inside, anybody in the group can
+        /// write that an envelope is from somebody else: who sends it is closed with a key that they all have.
+        pub yours: bool,
         pub id: MessageId,
         pub bytes: Blob<MAX_COMMIT>,
     }

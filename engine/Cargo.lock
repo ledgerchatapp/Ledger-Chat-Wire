@@ -3128,9 +3128,11 @@ dependencies = [
  "sqlite-wasm-vfs",
  "time",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wire-core",
  "wire-server",
  "wire-types",
+ "zeroize",
 ]
 
 [[package]]

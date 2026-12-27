@@ -65,7 +65,8 @@ pub struct PgTx<'a>(pub Transaction<'a>);
 
 fn entry(r: &Row) -> Stored<Entry> {
     let id = r.try_get::<_, &[u8]>(3)?.try_into().map_err(odd)?;
-    Ok(Entry { seq: u(r, 0)?, accepted_at: u(r, 1)?, is_commit: r.try_get(2)?, id, bytes: Blob(r.try_get(4)?) })
+    let (is_commit, yours) = (r.try_get(2)?, r.try_get(5)?);
+    Ok(Entry { seq: u(r, 0)?, accepted_at: u(r, 1)?, is_commit, yours, id, bytes: Blob(r.try_get(4)?) })
 }
 fn seat(r: &Row) -> Stored<Seat> {
     let until = r.try_get::<_, Option<i64>>(3)?.map(u64::try_from).transpose().map_err(odd)?;
@@ -160,15 +161,17 @@ impl Tx for PgTx<'_> {
             .execute(q, &[&day, &id, &n(e.seq), &n(e.accepted_at), &e.is_commit, &&e.id[..], &&by.0[..], &e.bytes.0])?;
         Ok(())
     }
-    fn find(&mut self, group: GroupId, mid: MessageId) -> Stored<Option<(u64, DeviceId)>> {
-        let r = self
-            .0
-            .query_opt("SELECT seq, device FROM entry WHERE grp = $1 AND id = $2", &[&&group.0[..], &&mid[..]])?;
-        r.map(|r| Ok((u(&r, 0)?, DeviceId(id(&r, 1)?)))).transpose()
+    fn find(&mut self, group: GroupId, by: DeviceId, mid: MessageId) -> Stored<Option<u64>> {
+        let q = "SELECT seq FROM entry WHERE grp = $1 AND device = $2 AND id = $3";
+        self.0.query_opt(q, &[&&group.0[..], &&by.0[..], &&mid[..]])?.map(|r| u(&r, 0)).transpose()
     }
-    fn read(&mut self, group: GroupId, after: u64, until: u64, limit: usize) -> Stored<Vec<Entry>> {
-        let q = "SELECT seq, accepted_at, is_commit, id, bytes FROM entry WHERE grp = $1 AND seq > $2 AND seq <= $3 ORDER BY seq LIMIT $4";
-        self.0.query(q, &[&&group.0[..], &n(after), &n(until), &(limit as i64)])?.iter().map(entry).collect()
+    fn read(&mut self, group: GroupId, who: DeviceId, after: u64, until: u64, limit: usize) -> Stored<Vec<Entry>> {
+        let q = "SELECT seq, accepted_at, is_commit, id, bytes, device = $5 FROM entry WHERE grp = $1 AND seq > $2 AND seq <= $3 ORDER BY seq LIMIT $4";
+        self.0
+            .query(q, &[&&group.0[..], &n(after), &n(until), &(limit as i64), &&who.0[..]])?
+            .iter()
+            .map(entry)
+            .collect()
     }
     fn seat(&mut self, group: GroupId, device: DeviceId) -> Stored<Option<Seat>> {
         let q = "SELECT device, account, from_seq, until_seq FROM seat WHERE grp = $1 AND device = $2";

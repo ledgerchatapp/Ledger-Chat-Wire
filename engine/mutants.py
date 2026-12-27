@@ -2,14 +2,15 @@
 """Breaks the engine on purpose, one piece at a time, and checks that the simulator notices.
 
 A simulator that finds nothing may be one that looks at nothing. Each entry removes one protection; if no law breaks
-in the given number of seeds, this script fails. It works on a copy and leaves the repository as it was.
+in the given number of seeds, and no test of attacks fails either, this script fails. It works on a copy and leaves the repository as it was.
 
-    python3 mutants.py [seeds] [steps]
+    python3 mutants.py [seeds] [steps] [part of a name]
 """
 import pathlib, shutil, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 SEEDS, STEPS = (sys.argv + ["400", "900"][len(sys.argv) - 1:])[1:3]
+ONLY = sys.argv[3] if len(sys.argv) > 3 else ""
 CORE, SERVER = "crates/wire-core/src", "crates/wire-server/src"
 MUTANTS = [
     ("the cursor moves apart from what was read", f"{CORE}/group.rs",
@@ -22,10 +23,11 @@ MUTANTS = [
      "self.now = std::mem::take(&mut self.again);", "self.now = false; self.again = false;"),
     ("a welcome is read before knowing if it is already in", f"{CORE}/engine.rs",
      "for state in [State::Opening, State::Joining] {", "for state in [State::Opening] {"),
+    ("whoever copies an envelope puts its author out", f"{CORE}/group.rs", "OwnPrivateMessage if e.yours =>", "OwnPrivateMessage if e.yours || !e.yours =>"),
     ("nobody takes out a device that left its account", f"{CORE}/group.rs", "want(db, id, &Intent::TakeOut(s.clone()), 0)?;", "let _ = s;"),
     ("the server takes what was closed before people changed", f"{SERVER}/lib.rs", "epoch < row.roster_epoch || ", ""),
     ("the server does not remember what it took", f"{SERVER}/lib.rs",
-     "Some((seq, by)) if by == me.device => {", "Some((_, by)) if by == me.device && false => { let seq = 0;"),
+     "if let Some(seq) = tx.find(p.group, me.device, m.id)? {", "if let (Some(seq), false) = (tx.find(p.group, me.device, m.id)?, true) {"),
     ("the server lets a device in twice", f"{SERVER}/lib.rs", "&& tx.has_welcome(me.device, c.group)?", "&& false"),
     ("a commit of an older epoch is taken", f"{SERVER}/lib.rs", "if message.epoch().as_u64() < row.epoch {", "if false {"),
     ("the other devices are not told of a new group", f"{SERVER}/lib.rs", "notices.push((d, Push::Group(GroupHead { group: row.id, last_seq: row.last_seq })));", ""),
@@ -37,7 +39,7 @@ def main():
         copy = pathlib.Path(t) / "engine"
         shutil.copytree(HERE, copy, ignore=shutil.ignore_patterns("target"))
         target = HERE / "target" / "mutants"
-        for name, file, old, new in [("nothing at all", MUTANTS[0][1], "", "")] + MUTANTS:
+        for name, file, old, new in [("nothing at all", MUTANTS[0][1], "", "")] + [m for m in MUTANTS if ONLY in m[0]]:
             path = copy / file
             good = path.read_text()
             if old and good.count(old) != 1:
@@ -55,8 +57,13 @@ def main():
                 if run.returncode:
                     sys.exit(f"with nothing broken it already fails: {seen}")
                 continue
-            print(f"{'seen  ' if run.returncode else 'MISSED'} {name}: {seen[:110]}", flush=True)
+            by_a_test = ""
             if not run.returncode:
+                # Bad luck did not get there in these seeds. There may be a test that goes straight to it.
+                tests = subprocess.run(["cargo", "test", "-q", "--release", "-p", "wire-sim", "--test", "attacks", "--target-dir", target], cwd=copy, capture_output=True, text=True)
+                by_a_test = next((l for l in tests.stdout.splitlines() if l.startswith("test ") and "FAILED" in l), "failed" if tests.returncode else "")
+            print(f"{'seen  ' if run.returncode or by_a_test else 'MISSED'} {name}: {(seen or by_a_test)[:110]}", flush=True)
+            if not run.returncode and not by_a_test:
                 missed.append(name)
             path.write_text(good)
     sys.exit(1 if missed else 0)

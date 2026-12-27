@@ -544,10 +544,19 @@ impl World {
     /// The laws of docs/protocol/WIRE_SPEC.md §9.
     pub fn check(&mut self) -> Result<(), Broken> {
         for g in self.groups.clone() {
+            let devices: Vec<DeviceId> = self.devices.iter().map(|d| d.id).collect();
             let log = self.db.look(|t| {
-                let all = t.read(g, 0, u64::MAX, usize::MAX >> 1)?;
+                let all = t.read(g, DeviceId([0; 32]), 0, u64::MAX, usize::MAX >> 1)?;
                 all.into_iter()
-                    .map(|e| Ok((t.find(g, e.id)?.map(|f| f.1).unwrap_or(DeviceId([0; 32])), e)))
+                    .map(|e| {
+                        // Who sent it: the one device for which the server has that name in that place.
+                        for d in &devices {
+                            if t.find(g, *d, e.id)? == Some(e.seq) {
+                                return Ok((*d, e));
+                            }
+                        }
+                        Ok((DeviceId([0; 32]), e))
+                    })
                     .collect::<Result<Vec<_>, _>>()
             });
             for (n, (_, e)) in log.iter().enumerate() {

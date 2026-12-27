@@ -25,6 +25,8 @@ sqlite-wasm-vfs = { version = "=0.3.1", features = ["sahpool"] }
 # The bookkeeping of OpenMLS's tables asks for the date: without this it stops the engine.
 time = { version = "0.3", features = ["wasm-bindgen"] }
 wasm-bindgen = "=0.2.131"
+wasm-bindgen-futures = "=0.4.81"
+zeroize = "=1.9.2"
 wire-core.workspace = true
 wire-server = { workspace = true, optional = true }
 wire-types.workspace = true
