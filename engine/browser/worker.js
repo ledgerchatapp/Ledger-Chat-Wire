@@ -27,5 +27,7 @@ try {
   }
   postMessage({ ...out, loadMs: Math.round(loadMs), bytesOnDisk: bytes, filesWithThePhrase: readable, filesThatLookLikeSqlite: sqliteHeaders, wanted: wanted.length });
 } catch (e) {
-  postMessage({ error: String(e?.stack ?? e) });
+  // The stack of WebKit and Firefox does not say what happened: the message goes first.
+  const said = String(e), where = e?.stack ?? '';
+  postMessage({ error: where.startsWith(said) ? where : `${said}\n${where}` });
 }
