@@ -14,8 +14,8 @@ ONLY = sys.argv[3] if len(sys.argv) > 3 else ""
 CORE, SERVER = "crates/wire-core/src", "crates/wire-server/src"
 MUTANTS = [
     ("the cursor moves apart from what was read", f"{CORE}/group.rs",
-     'db.execute("UPDATE grp SET cursor = ?1 WHERE id = ?2", params![e.seq, id.0])?;\n        if e.is_commit',
-     'db.execute("UPDATE grp SET cursor = ?1 WHERE id = ?2", params![e.seq, id.0])?;\n        db.execute_batch("COMMIT; BEGIN")?;\n        if e.is_commit'),
+     "db::took(db, id, e.seq, e.id, e.accepted_at)?;\n        if e.is_commit",
+     'db::took(db, id, e.seq, e.id, e.accepted_at)?;\n        db.execute_batch("COMMIT; BEGIN")?;\n        if e.is_commit'),
     ("after a failed write it trusts its memory", f"{CORE}/engine.rs", "self.tools.live.clear();", ""),
     ("a half undone step is read as true", f"{CORE}/engine.rs", "if !db.is_autocommit() {", "if false {"),
     ("a message is closed again every time", f"{CORE}/group.rs", "Some(s) => s,\n                None => {", "Some(_) | None => {"),
@@ -29,7 +29,7 @@ MUTANTS = [
     ("the server does not remember what it took", f"{SERVER}/lib.rs",
      "if let Some(seq) = tx.find(p.group, me.device, m.id)? {", "if let (Some(seq), false) = (tx.find(p.group, me.device, m.id)?, true) {"),
     ("the server lets a device in twice", f"{SERVER}/lib.rs", "&& tx.has_welcome(me.device, c.group)?", "&& false"),
-    ("a commit of an older epoch is taken", f"{SERVER}/lib.rs", "if message.epoch().as_u64() < row.epoch {", "if false {"),
+    ("a commit of an older epoch is taken", f"{SERVER}/lib.rs", "e if e < row.epoch => return Err(Refusal::EpochMoved.into()),", ""),
     ("copy: a server that went back is not noticed", f"{CORE}/engine.rs",
      "if g.head.last_seq < r.cursor || g.head.last_seq == r.cursor && other {", "if other && false {"),
     ("copy: what the server lost is not said again", f"{CORE}/group.rs", "q.query_map(params![id.0, me, lost], content)?", "q.query_map(params![id.0, me, i64::MAX], content)?"),
