@@ -1,0 +1,446 @@
+//! The delivery service: it puts the messages of each group in order, checks that every commit follows the rules, and
+//! keeps sealed envelopes until they are read. It never holds a key that opens one.
+//!
+//! This file has no network and no database in it: it works on a [`store::Tx`], so the simulator runs exactly what
+//! production runs.
+
+pub mod mem;
+pub mod store;
+
+use openmls::prelude::{tls_codec::DeserializeBytes, tls_codec::Serialize, *};
+use openmls_memory_storage::MemoryStorage;
+use openmls_rust_crypto::RustCrypto;
+use store::{GroupRow, Seat, StoreError, Tx};
+use wire_policy::{check_commit, check_group, member, Change, CommitView, GroupPolicy, Kind, Member, SUITE};
+use wire_types::{Commit, GroupId, KeyPackages, *};
+
+/// How many epochs back a message may have been sealed, when only keys were renewed since.
+pub const PAST_EPOCHS: u64 = 5;
+
+/// Something to tell a device that is connected.
+pub type Notice = (DeviceId, Push);
+
+enum Stop {
+    Refuse(Refusal),
+    Store(StoreError),
+}
+impl From<Refusal> for Stop {
+    fn from(r: Refusal) -> Self {
+        Self::Refuse(r)
+    }
+}
+impl From<StoreError> for Stop {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+type Done<T> = Result<T, Stop>;
+
+fn malformed<E>(_: E) -> Refusal {
+    Refusal::Malformed
+}
+
+#[derive(Default)]
+pub struct Service {
+    crypto: RustCrypto,
+}
+
+/// A group rebuilt from what the server hands to whoever joins: one single copy of the truth, checked every time.
+struct Standing {
+    group: PublicGroup,
+    policy: GroupPolicy,
+    seats: Vec<(u32, Member)>,
+}
+
+impl Service {
+    /// One request. On `Err` the caller undoes the transaction; a refusal changes nothing either.
+    pub fn handle(
+        &self,
+        tx: &mut impl Tx,
+        device: DeviceId,
+        r: Request,
+        now_ms: u64,
+    ) -> Result<(Response, Vec<Notice>), StoreError> {
+        let mut notices = Vec::new();
+        match self.answer(tx, device, r, now_ms, &mut notices) {
+            Ok(response) => Ok((response, notices)),
+            Err(Stop::Refuse(why)) => Ok((Response::Refused(why), Vec::new())),
+            Err(Stop::Store(e)) => Err(e),
+        }
+    }
+
+    fn answer(
+        &self,
+        tx: &mut impl Tx,
+        device: DeviceId,
+        r: Request,
+        now_ms: u64,
+        notices: &mut Vec<Notice>,
+    ) -> Done<Response> {
+        if let Request::Register(r) = r {
+            return self.register(tx, device, &r.chain.0);
+        }
+        let account = tx.account_of(device)?.ok_or(Refusal::NotAllowed)?;
+        let me = Member { account, device };
+        Ok(match r {
+            Request::Register(_) => Response::Done,
+            Request::AddKeyPackages(k) => self.add_key_packages(tx, me, &k, now_ms)?,
+            Request::ClaimKeyPackages(whose) => {
+                let mut out = Vec::new();
+                for d in Devices::from_chain(whose, &tx.chain(whose)?).map_err(malformed)?.active {
+                    if let Some(k) = tx.take_key_package(d)? {
+                        out.push(ClaimedKeyPackage { device: d, key_package: Blob(k) });
+                    }
+                }
+                Response::KeyPackages(List(out))
+            }
+            Request::GetChain(whose) => Response::Chain(List(tx.chain(whose)?)),
+            Request::CreateGroup(c) => self.create(tx, me, &c, notices)?,
+            Request::Commit(c) => self.commit(tx, me, &c, now_ms, notices)?,
+            Request::Publish(p) => self.publish(tx, me, p, now_ms, notices)?,
+            Request::Fetch(f) => {
+                let seat = tx.seat(f.group, device)?.ok_or(Refusal::NotFound)?;
+                let last = seat.until.unwrap_or(u64::MAX);
+                let mut entries = tx.read(f.group, f.after.max(seat.from), last, MAX_ENTRIES + 1)?;
+                let more = entries.len() > MAX_ENTRIES;
+                entries.truncate(MAX_ENTRIES);
+                Response::Entries(Entries { group: f.group, entries: List(entries), more })
+            }
+            Request::ListGroups => {
+                let mut all = Vec::new();
+                for head in tx.groups_of(account)? {
+                    let mut gone = tx.gone(head.group)?;
+                    gone.truncate(16);
+                    all.push(GroupState { head, gone: List(gone) });
+                }
+                Response::Groups(List(all))
+            }
+            Request::GetJoinInfo(group) => {
+                let row = self.visible(tx, group, me)?;
+                Response::JoinInfo(JoinInfo { group, group_info: Blob(row.group_info), tree: Blob(row.tree) })
+            }
+            Request::FetchWelcomes(after) => Response::Welcomes(List(tx.welcomes(device, after, 16)?)),
+            Request::AppendStatement(s) => {
+                tx.lock_chain(account)?;
+                let known = Devices::from_chain(account, &tx.chain(account)?).map_err(malformed)?;
+                known.then(account, &s).map_err(malformed)?;
+                tx.append_statement(account, &s)?;
+                // Whoever shares a group with a device that left has to take it out.
+                for g in tx.groups_of(account)? {
+                    for s in tx.seats(g.group)?.iter().filter(|s| s.until.is_none()) {
+                        notices.push((s.device, Push::Account(account)));
+                    }
+                }
+                Response::Done
+            }
+        })
+    }
+
+    fn register(&self, tx: &mut impl Tx, device: DeviceId, chain: &[SignedStatement]) -> Done<Response> {
+        let account = chain.first().ok_or(Refusal::Malformed)?.account();
+        tx.lock_chain(account)?;
+        let known = tx.chain(account)?;
+        // One of the two is the beginning of the other. If they part, somebody signed two different pasts.
+        if known.iter().zip(chain).any(|(a, b)| a.statement != b.statement) {
+            return Err(Refusal::AlreadyExists.into());
+        }
+        let longest = if chain.len() > known.len() { chain } else { &known };
+        let devices = Devices::from_chain(account, longest).map_err(malformed)?;
+        if !devices.active.contains(&device) {
+            return Err(Refusal::NotAllowed.into());
+        }
+        let new = chain.get(known.len()..).unwrap_or_default();
+        for s in new {
+            if s.statement.admit && tx.account_of(s.statement.device)?.is_some() {
+                return Err(Refusal::NotAllowed.into()); // that device already speaks for somebody
+            }
+        }
+        for s in new {
+            tx.append_statement(account, s)?;
+        }
+        Ok(Response::Done)
+    }
+
+    fn add_key_packages(&self, tx: &mut impl Tx, me: Member, k: &KeyPackages, now_ms: u64) -> Done<Response> {
+        let offered = k.one_use.0.iter().map(|b| (b, false)).chain(k.last_resort.iter().map(|b| (b, true)));
+        for (bytes, last_resort) in offered {
+            let parsed = KeyPackageIn::tls_deserialize_exact_bytes(&bytes.0).map_err(malformed)?;
+            let now = LeafNodeLifetimePolicy::VerifyAt(now_ms / 1000);
+            let kp =
+                parsed.validate_with_lifetime_policy(&self.crypto, ProtocolVersion::Mls10, now).map_err(malformed)?;
+            let leaf = kp.leaf_node();
+            if kp.ciphersuite() != SUITE || member(leaf.credential(), leaf.signature_key().as_slice()) != Ok(me) {
+                return Err(Refusal::Malformed.into());
+            }
+            tx.add_key_package(me.device, &bytes.0, last_resort)?;
+        }
+        Ok(Response::KeyPackageCount(tx.key_package_count(me.device)?))
+    }
+
+    /// A group, for somebody who may know that it exists. The name of a private chat can be worked out from two
+    /// addresses, so for a stranger it is not there: otherwise anybody could ask who talks to whom.
+    fn visible(&self, tx: &mut impl Tx, group: GroupId, me: Member) -> Done<GroupRow> {
+        let row = tx.lock_group(group)?.ok_or(Refusal::NotFound)?;
+        if row.by_name || tx.groups_of(me.account)?.iter().any(|g| g.group == group) {
+            Ok(row)
+        } else {
+            Err(Refusal::NotFound.into())
+        }
+    }
+
+    /// The group that this information and this tree describe, with everybody in it checked.
+    fn standing(&self, id: GroupId, group_info: &[u8], tree: &[u8]) -> Result<Standing, Refusal> {
+        let message = MlsMessageIn::tls_deserialize_exact_bytes(group_info).map_err(malformed)?;
+        let MlsMessageBodyIn::GroupInfo(info) = message.extract() else { return Err(Refusal::Malformed) };
+        let tree = RatchetTreeIn::tls_deserialize_exact_bytes(tree).map_err(malformed)?;
+        let (group, info) = PublicGroup::from_external_with_lifetime_policy(
+            &self.crypto,
+            &MemoryStorage::default(),
+            tree,
+            info,
+            ProposalStore::new(),
+            // How long a key package may wait is checked when it comes in, not years later.
+            LeafNodeLifetimePolicy::Skip,
+        )
+        .map_err(malformed)?;
+        if info.extensions().external_pub().is_none() {
+            return Err(Refusal::Malformed); // nobody could come in by themselves
+        }
+        let seats = group.members().map(|m| Ok((m.index.u32(), member(&m.credential, &m.signature_key)?)));
+        let seats = seats.collect::<Result<Vec<_>, wire_policy::Deny>>().map_err(|_| Refusal::AgainstPolicy)?;
+        let all: Vec<Member> = seats.iter().map(|s| s.1).collect();
+        let policy = check_group(id, group.group_context(), &all).map_err(|_| Refusal::AgainstPolicy)?;
+        Ok(Standing { group, policy, seats })
+    }
+
+    fn create(&self, tx: &mut impl Tx, me: Member, c: &CreateGroup, notices: &mut Vec<Notice>) -> Done<Response> {
+        let s = self.standing(c.group, &c.group_info.0, &c.tree.0)?;
+        let alone = matches!(s.seats.as_slice(), [(_, m)] if *m == me);
+        if !alone || s.group.group_context().epoch().as_u64() != 0 || !s.policy.is_owner(&me.account) {
+            return Err(Refusal::AgainstPolicy.into());
+        }
+        let (group_info, tree) = (c.group_info.0.clone(), c.tree.0.clone());
+        let by_name = s.policy.kind == Kind::Channel;
+        let row = GroupRow {
+            id: c.group,
+            epoch: 0,
+            roster_epoch: 0,
+            last_seq: 0,
+            by_name,
+            creator: me.device,
+            group_info,
+            tree,
+        };
+        if !tx.insert_group(&row)? {
+            let mine = tx.lock_group(c.group)?.is_some_and(|r| r.creator == me.device);
+            // The answer got lost the first time; or somebody else opened it before.
+            return if mine {
+                Ok(Response::Accepted(Accepted { group: c.group, seq: 0 }))
+            } else {
+                Err(Refusal::AlreadyExists.into())
+            };
+        }
+        tx.put_seat(c.group, &Seat { device: me.device, account: me.account, from: 0, until: None })?;
+        for a in &s.policy.owners.0 {
+            tx.add_person(c.group, *a)?;
+            // Their devices can already come in by themselves.
+            for d in Devices::from_chain(*a, &tx.chain(*a)?).map_err(malformed)?.active {
+                if d != me.device {
+                    notices.push((d, Push::Group(GroupHead { group: c.group, last_seq: 0 })));
+                }
+            }
+        }
+        Ok(Response::Accepted(Accepted { group: c.group, seq: 0 }))
+    }
+
+    fn commit(
+        &self,
+        tx: &mut impl Tx,
+        me: Member,
+        c: &Commit,
+        now_ms: u64,
+        notices: &mut Vec<Notice>,
+    ) -> Done<Response> {
+        let mut row = self.visible(tx, c.group, me)?;
+        if let Some((seq, by)) = tx.find(c.group, c.id)? {
+            // The answer got lost the first time.
+            return if by == me.device {
+                Ok(Response::Accepted(Accepted { group: c.group, seq }))
+            } else {
+                Err(Refusal::Malformed.into())
+            };
+        }
+        let message = MlsMessageIn::tls_deserialize_exact_bytes(&c.commit.0).map_err(malformed)?;
+        let message = message.try_into_protocol_message().map_err(malformed)?;
+        if message.epoch().as_u64() < row.epoch {
+            return Err(Refusal::EpochMoved.into());
+        }
+        let now = now_ms / 1000;
+        let Standing { mut group, seats, .. } = self.standing(c.group, &row.group_info, &row.tree)?;
+        let processed = group
+            .process_message_with_lifetime_policy(&self.crypto, message, LeafNodeLifetimePolicy::VerifyAt(now))
+            .map_err(malformed)?;
+        let evidence = Evidence::from_bytes(processed.aad()).map_err(malformed)?;
+        let sender = processed.sender().clone();
+        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
+            return Err(Refusal::Malformed.into());
+        };
+        let author = match &sender {
+            Sender::Member(i) => seats.iter().find(|s| s.0 == i.u32()).map(|s| s.1),
+            _ => staged.update_path_leaf_node().and_then(|l| member(l.credential(), l.signature_key().as_slice()).ok()),
+        };
+        if evidence.id != c.id || author != Some(me) {
+            return Err(Refusal::Malformed.into());
+        }
+        let all: Vec<Member> = seats.iter().map(|s| s.1).collect();
+        let change = check_commit(&CommitView {
+            group: c.group,
+            context: group.group_context(),
+            members: &|i| seats.iter().find(|s| s.0 == i).map(|s| s.1),
+            all: &all,
+            sender: &sender,
+            staged: &staged,
+            evidence: &evidence,
+            accepted_at: now,
+            revoked: &|_| false, // asked below, of the chains themselves
+        })
+        .map_err(|_| Refusal::AgainstPolicy)?;
+        for m in &change.added {
+            if tx.account_of(m.device)? != Some(m.account) {
+                return Err(Refusal::AgainstPolicy.into());
+            }
+        }
+
+        // What it hands to whoever comes next has to be this very group.
+        group.merge_commit(&MemoryStorage::default(), *staged).map_err(malformed)?;
+        let tree = RatchetTreeIn::from(group.export_ratchet_tree()).tls_serialize_detached().map_err(malformed)?;
+        let next = self.standing(c.group, &c.group_info.0, &tree)?;
+        let same = next.group.group_context() == group.group_context()
+            && next.group.confirmation_tag() == group.confirmation_tag();
+        let invites = matches!(sender, Sender::Member(_)) && !change.added.is_empty();
+        if !same || invites != c.welcome.is_some() {
+            return Err(Refusal::Malformed.into());
+        }
+
+        row.last_seq += 1;
+        row.epoch = group.group_context().epoch().as_u64();
+        if !change.is_only_keys() {
+            row.roster_epoch = row.epoch;
+        }
+        (row.group_info, row.tree) = (c.group_info.0.clone(), tree);
+        let entry = Entry {
+            seq: row.last_seq,
+            accepted_at: now_ms,
+            is_commit: true,
+            id: c.id,
+            bytes: Blob(c.commit.0.clone()),
+        };
+        tx.append(c.group, me.device, &entry)?;
+        self.seat_people(tx, &row, &next.policy, &change, c.welcome.as_ref().map(|w| w.0.as_slice()), notices)?;
+        tx.update_group(&row)?;
+        tell(tx, &row, me.device, notices)?;
+        Ok(Response::Accepted(Accepted { group: c.group, seq: row.last_seq }))
+    }
+
+    fn seat_people(
+        &self,
+        tx: &mut impl Tx,
+        row: &GroupRow,
+        policy: &GroupPolicy,
+        change: &Change,
+        welcome: Option<&[u8]>,
+        notices: &mut Vec<Notice>,
+    ) -> Done<()> {
+        for m in &change.removed {
+            if let Some(mut s) = tx.seat(row.id, m.device)? {
+                s.until = Some(row.last_seq);
+                tx.put_seat(row.id, &s)?;
+                notices.push((m.device, Push::Group(GroupHead { group: row.id, last_seq: row.last_seq })));
+            }
+        }
+        for m in &change.added {
+            let from = row.last_seq - 1;
+            tx.put_seat(row.id, &Seat { device: m.device, account: m.account, from, until: None })?;
+            tx.add_person(row.id, m.account)?;
+            if let Some(w) = welcome {
+                tx.add_welcome(m.device, row.id, row.last_seq, w, &row.tree)?;
+                notices.push((m.device, Push::Welcome));
+            }
+        }
+        if policy.kind == Kind::Channel {
+            let seats = tx.seats(row.id)?;
+            for m in &change.removed {
+                if !policy.is_owner(&m.account) && !seats.iter().any(|s| s.account == m.account && s.until.is_none()) {
+                    tx.remove_person(row.id, m.account)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        tx: &mut impl Tx,
+        me: Member,
+        p: Publish,
+        now_ms: u64,
+        notices: &mut Vec<Notice>,
+    ) -> Done<Response> {
+        let mut row = self.visible(tx, p.group, me)?;
+        if !tx.seat(p.group, me.device)?.is_some_and(|s| s.until.is_none()) {
+            return Err(Refusal::NotFound.into());
+        }
+        let (before, mut seqs, mut stopped) = (row.last_seq, Vec::new(), None);
+        for m in p.messages.0 {
+            match tx.find(p.group, m.id)? {
+                Some((seq, by)) if by == me.device => {
+                    seqs.push(seq);
+                    continue;
+                }
+                Some(_) => {
+                    stopped = Some(Refusal::Malformed);
+                    break;
+                }
+                None => {}
+            }
+            if let Err(why) = check_sealed(&row, &m.bytes.0) {
+                stopped = Some(why);
+                break;
+            }
+            row.last_seq += 1;
+            seqs.push(row.last_seq);
+            let entry =
+                Entry { seq: row.last_seq, accepted_at: now_ms, is_commit: false, id: m.id, bytes: Blob(m.bytes.0) };
+            tx.append(p.group, me.device, &entry)?;
+        }
+        if row.last_seq > before {
+            tx.update_group(&row)?;
+            tell(tx, &row, me.device, notices)?;
+        }
+        Ok(Response::Published(Published { group: p.group, seqs: List(seqs), stopped }))
+    }
+}
+
+/// All that can be said of a message without opening it: that it is one, for this group, and that everybody who is in
+/// the group now has the key. If anybody came or went since it was sealed, it has to be sealed again.
+fn check_sealed(row: &GroupRow, bytes: &[u8]) -> Result<(), Refusal> {
+    let m = MlsMessageIn::tls_deserialize_exact_bytes(bytes).map_err(malformed)?;
+    let m = m.try_into_protocol_message().map_err(malformed)?;
+    let epoch = m.epoch().as_u64();
+    let sealed = matches!(m, ProtocolMessage::PrivateMessage(_)) && m.content_type() == ContentType::Application;
+    if !sealed || m.group_id().as_slice() != row.id.0 || epoch > row.epoch {
+        return Err(Refusal::Malformed);
+    }
+    if epoch < row.roster_epoch || epoch + PAST_EPOCHS < row.epoch {
+        return Err(Refusal::EpochTooOld);
+    }
+    Ok(())
+}
+
+fn tell(tx: &mut impl Tx, row: &GroupRow, except: DeviceId, notices: &mut Vec<Notice>) -> Done<()> {
+    let head = GroupHead { group: row.id, last_seq: row.last_seq };
+    let seats = tx.seats(row.id)?;
+    let to = seats.iter().filter(|s| s.until.is_none() && s.device != except);
+    notices.extend(to.map(|s| (s.device, Push::Group(head.clone()))));
+    Ok(())
+}

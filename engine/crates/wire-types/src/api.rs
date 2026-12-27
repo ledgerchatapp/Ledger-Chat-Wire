@@ -34,6 +34,8 @@ wire_struct! {
     }
     pub struct Commit {
         pub group: GroupId,
+        /// The same as in its evidence.
+        pub id: MessageId,
         pub commit: Blob<MAX_COMMIT>,
         /// For the devices that come in with it.
         pub welcome: Option<Blob<MAX_WELCOME>>,
@@ -80,6 +82,12 @@ wire_struct! {
         pub tree: Blob<MAX_TREE>,
     }
     pub struct GroupHead { pub group: GroupId, pub last_seq: u64 }
+    /// A group of this person, for a device that comes back.
+    pub struct GroupState {
+        pub head: GroupHead,
+        /// Accounts with a device in it that is no longer theirs. Somebody has to take it out.
+        pub gone: List<AccountId, 16>,
+    }
     pub struct Accepted { pub group: GroupId, pub seq: u64 }
     pub struct Published {
         pub group: GroupId,
@@ -135,7 +143,7 @@ wire_enum! {
         5 => Accepted(Accepted),
         6 => Published(Published),
         7 => Entries(Entries),
-        8 => Groups(List<GroupHead, MAX_GROUPS>),
+        8 => Groups(List<GroupState, MAX_GROUPS>),
         9 => JoinInfo(JoinInfo),
         10 => Welcomes(List<Welcome, 16>),
         /// How many of its one-use key packages are left.

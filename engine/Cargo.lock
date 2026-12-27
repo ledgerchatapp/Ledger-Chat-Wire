@@ -2430,6 +2430,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wire-server"
+version = "0.1.0"
+dependencies = [
+ "openmls",
+ "openmls_memory_storage",
+ "openmls_rust_crypto",
+ "wire-policy",
+ "wire-types",
+]
+
+[[package]]
 name = "wire-types"
 version = "0.1.0"
 dependencies = [

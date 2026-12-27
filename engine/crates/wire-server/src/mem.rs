@@ -1,0 +1,136 @@
+//! A database in memory, for the simulator and the tests.
+
+use crate::store::*;
+use std::collections::{BTreeMap, BTreeSet};
+use wire_types::*;
+
+type OneUse = Vec<Vec<u8>>;
+type LastResort = Option<Vec<u8>>;
+
+#[derive(Clone, Default)]
+pub struct MemDb {
+    chains: BTreeMap<AccountId, Vec<SignedStatement>>,
+    devices: BTreeMap<DeviceId, (AccountId, bool)>,
+    key_packages: BTreeMap<DeviceId, (OneUse, LastResort)>,
+    seen_key_packages: BTreeSet<Vec<u8>>,
+    groups: BTreeMap<GroupId, GroupRow>,
+    log: BTreeMap<(GroupId, u64), (DeviceId, Entry)>,
+    ids: BTreeMap<(GroupId, MessageId), (u64, DeviceId)>,
+    seats: BTreeMap<(GroupId, DeviceId), Seat>,
+    people: BTreeSet<(AccountId, GroupId)>,
+    welcomes: BTreeMap<(DeviceId, u64), Welcome>,
+    welcome_number: u64,
+}
+
+impl MemDb {
+    /// What the server took, in order, and who sent it. For whoever checks a simulation.
+    pub fn log_of(&self, group: GroupId) -> Vec<(DeviceId, Entry)> {
+        self.log.range((group, 0)..=(group, u64::MAX)).map(|(_, v)| v.clone()).collect()
+    }
+    pub fn group_ids(&self) -> Vec<GroupId> {
+        self.groups.keys().copied().collect()
+    }
+}
+
+impl Tx for MemDb {
+    fn chain(&mut self, account: AccountId) -> Stored<Vec<SignedStatement>> {
+        Ok(self.chains.get(&account).cloned().unwrap_or_default())
+    }
+    fn lock_chain(&mut self, _: AccountId) -> Stored<()> {
+        Ok(())
+    }
+    fn append_statement(&mut self, account: AccountId, s: &SignedStatement) -> Stored<()> {
+        self.chains.entry(account).or_default().push(s.clone());
+        self.devices.insert(s.statement.device, (account, s.statement.admit));
+        Ok(())
+    }
+    fn account_of(&mut self, device: DeviceId) -> Stored<Option<AccountId>> {
+        Ok(self.devices.get(&device).filter(|d| d.1).map(|d| d.0))
+    }
+    fn add_key_package(&mut self, device: DeviceId, bytes: &[u8], last_resort: bool) -> Stored<()> {
+        let k = self.key_packages.entry(device).or_default();
+        if last_resort {
+            k.1 = Some(bytes.to_vec());
+        } else if self.seen_key_packages.insert(bytes.to_vec()) {
+            k.0.push(bytes.to_vec());
+        }
+        Ok(())
+    }
+    fn key_package_count(&mut self, device: DeviceId) -> Stored<u32> {
+        Ok(self.key_packages.get(&device).map_or(0, |k| k.0.len() as u32))
+    }
+    fn take_key_package(&mut self, device: DeviceId) -> Stored<Option<Vec<u8>>> {
+        Ok(self
+            .key_packages
+            .get_mut(&device)
+            .and_then(|k| if k.0.is_empty() { k.1.clone() } else { Some(k.0.remove(0)) }))
+    }
+    fn lock_group(&mut self, id: GroupId) -> Stored<Option<GroupRow>> {
+        Ok(self.groups.get(&id).cloned())
+    }
+    fn insert_group(&mut self, row: &GroupRow) -> Stored<bool> {
+        if self.groups.contains_key(&row.id) {
+            return Ok(false);
+        }
+        self.groups.insert(row.id, row.clone());
+        Ok(true)
+    }
+    fn update_group(&mut self, row: &GroupRow) -> Stored<()> {
+        self.groups.insert(row.id, row.clone());
+        Ok(())
+    }
+    fn append(&mut self, group: GroupId, by: DeviceId, entry: &Entry) -> Stored<()> {
+        self.ids.insert((group, entry.id), (entry.seq, by));
+        self.log.insert((group, entry.seq), (by, entry.clone()));
+        Ok(())
+    }
+    fn find(&mut self, group: GroupId, id: MessageId) -> Stored<Option<(u64, DeviceId)>> {
+        Ok(self.ids.get(&(group, id)).copied())
+    }
+    fn read(&mut self, group: GroupId, after: u64, until: u64, limit: usize) -> Stored<Vec<Entry>> {
+        if after >= until {
+            return Ok(Vec::new());
+        }
+        Ok(self.log.range((group, after + 1)..=(group, until)).take(limit).map(|(_, e)| e.1.clone()).collect())
+    }
+    fn seat(&mut self, group: GroupId, device: DeviceId) -> Stored<Option<Seat>> {
+        Ok(self.seats.get(&(group, device)).copied())
+    }
+    fn seats(&mut self, group: GroupId) -> Stored<Vec<Seat>> {
+        let all = (group, DeviceId([0; 32]))..=(group, DeviceId([255; 32]));
+        Ok(self.seats.range(all).map(|(_, s)| *s).collect())
+    }
+    fn put_seat(&mut self, group: GroupId, seat: &Seat) -> Stored<()> {
+        self.seats.insert((group, seat.device), *seat);
+        Ok(())
+    }
+    fn add_person(&mut self, group: GroupId, account: AccountId) -> Stored<()> {
+        self.people.insert((account, group));
+        Ok(())
+    }
+    fn remove_person(&mut self, group: GroupId, account: AccountId) -> Stored<()> {
+        self.people.remove(&(account, group));
+        Ok(())
+    }
+    fn groups_of(&mut self, account: AccountId) -> Stored<Vec<GroupHead>> {
+        let all = (account, GroupId([0; 32]))..=(account, GroupId([255; 32]));
+        let ids = self.people.range(all).map(|p| p.1);
+        Ok(ids.filter_map(|g| self.groups.get(&g)).map(|g| GroupHead { group: g.id, last_seq: g.last_seq }).collect())
+    }
+    fn gone(&mut self, group: GroupId) -> Stored<Vec<AccountId>> {
+        let seats = self.seats(group)?;
+        let out = seats.iter().filter(|s| s.until.is_none() && !self.devices.get(&s.device).is_some_and(|d| d.1));
+        Ok(out.map(|s| s.account).collect::<BTreeSet<_>>().into_iter().collect())
+    }
+    fn add_welcome(&mut self, device: DeviceId, group: GroupId, seq: u64, welcome: &[u8], tree: &[u8]) -> Stored<()> {
+        self.welcome_number += 1;
+        let number = self.welcome_number;
+        let (welcome, tree) = (Blob(welcome.to_vec()), Blob(tree.to_vec()));
+        self.welcomes.insert((device, number), Welcome { number, group, seq, welcome, tree });
+        Ok(())
+    }
+    fn welcomes(&mut self, device: DeviceId, after: u64, limit: usize) -> Stored<Vec<Welcome>> {
+        self.welcomes.retain(|(d, n), _| *d != device || *n > after);
+        Ok(self.welcomes.range((device, 0)..=(device, u64::MAX)).take(limit).map(|(_, w)| w.clone()).collect())
+    }
+}

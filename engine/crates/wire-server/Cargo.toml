@@ -1,0 +1,18 @@
+[package]
+name = "wire-server"
+description = "Puts the messages of a group in order, checks its commits, and keeps sealed envelopes. It holds no key"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+openmls.workspace = true
+openmls_memory_storage.workspace = true
+openmls_rust_crypto.workspace = true
+wire-policy.workspace = true
+wire-types.workspace = true
+
+[lints]
+workspace = true
