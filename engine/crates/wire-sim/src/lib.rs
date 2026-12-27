@@ -67,6 +67,8 @@ struct Truth {
     invited: BTreeMap<GroupId, BTreeSet<AccountId>>,
     banned: BTreeMap<GroupId, BTreeSet<AccountId>>,
     left: BTreeMap<GroupId, BTreeSet<AccountId>>,
+    /// Who was in each group when the server was put back from a copy, and the devices of its owner that knew.
+    had: BTreeMap<GroupId, (BTreeSet<AccountId>, BTreeSet<DeviceId>)>,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -79,6 +81,8 @@ pub struct Counts {
     pub lost: u64,
     pub repeated: u64,
     pub devices: u64,
+    /// Times that the server was put back from an older copy.
+    pub restored: u64,
 }
 impl std::ops::AddAssign for Counts {
     fn add_assign(&mut self, o: Self) {
@@ -90,8 +94,12 @@ impl std::ops::AddAssign for Counts {
         self.lost += o.lost;
         self.repeated += o.repeated;
         self.devices += o.devices;
+        self.restored += o.restored;
     }
 }
+
+#[cfg(feature = "postgres")]
+const TABLES: [&str; 8] = ["statement", "device", "key_package", "grp", "entry", "seat", "person", "welcome"];
 
 /// Where the service keeps things: in memory, or in a real PostgreSQL.
 pub enum Store {
@@ -120,6 +128,32 @@ impl Store {
             }
         }
     }
+    /// A copy of everything, inside the database itself when it is a real one.
+    fn copy(&mut self) -> Option<Box<MemDb>> {
+        match self {
+            Self::Mem(db) => Some(db.clone()),
+            #[cfg(feature = "postgres")]
+            Self::Pg(c) => {
+                for t in TABLES {
+                    c.batch_execute(&format!("DROP TABLE IF EXISTS copy_{t}; CREATE TEMP TABLE copy_{t} AS TABLE {t}"))
+                        .unwrap();
+                }
+                Some(Box::default())
+            }
+        }
+    }
+    fn put_back(&mut self, copy: &MemDb) {
+        match self {
+            Self::Mem(db) => **db = copy.clone(),
+            #[cfg(feature = "postgres")]
+            Self::Pg(c) => {
+                for t in TABLES {
+                    let q = format!("DELETE FROM {t}; INSERT INTO {t} OVERRIDING SYSTEM VALUE SELECT * FROM copy_{t}");
+                    c.batch_execute(&q).unwrap();
+                }
+            }
+        }
+    }
     fn look<T>(&mut self, f: impl FnOnce(&mut dyn Tx) -> wire_server::store::Stored<T>) -> T {
         match self {
             Self::Mem(db) => f(db.as_mut()).unwrap(),
@@ -141,6 +175,9 @@ pub struct World {
     truth: Truth,
     channels: Vec<GroupId>,
     ticket_number: u64,
+    copy: Option<Box<MemDb>>,
+    /// Says what passes, to follow a seed that breaks a law.
+    trace: bool,
     pub counts: Counts,
 }
 
@@ -180,6 +217,8 @@ impl World {
             truth: Truth::default(),
             channels: Vec::new(),
             ticket_number: 0,
+            copy: None,
+            trace: std::env::var_os("WIRE_TRACE").is_some(),
             counts: Counts::default(),
         }
     }
@@ -230,16 +269,49 @@ impl World {
         let s = sign(&p.key, s);
         let by =
             self.devices.iter().find(|x| x.person == person && !x.revoked && x.id != self.devices[d].id).unwrap().id;
-        // The chain that the server has may be behind: the device that says it sends all of it first.
-        let all = Request::Register(Register { chain: List(p.chain.clone()) });
-        if !matches!(self.db.serve(&self.service, by, all, self.now), Ok((Response::Done, _))) {
-            return;
-        }
-        let (r, notices) = self.db.serve(&self.service, by, Request::AppendStatement(s.clone()), self.now).unwrap();
-        assert_eq!(r, Response::Done);
         p.chain.push(s);
         self.devices[d].revoked = true;
-        self.tell(notices);
+        let (chain, by) = (p.chain.clone(), self.devices.iter().position(|x| x.id == by).unwrap());
+        self.with(by, 0, |e| e.say(&chain)).expect("a chain that goes on");
+    }
+
+    fn copy(&mut self) {
+        self.copy = self.db.copy();
+    }
+    /// The server is lost, and is put back from a copy made some time ago. What it took since then is gone, and nobody
+    /// tells the devices.
+    fn restore(&mut self) {
+        let Some(copy) = &self.copy else { return };
+        for g in self.groups.clone() {
+            let seats = self.db.look(|t| t.seats(g));
+            let seats: Vec<_> = seats.into_iter().filter(|s| s.until.is_none()).collect();
+            let people: BTreeSet<_> = seats.iter().map(|s| s.account).collect();
+            let knew = self.devices.iter().filter(|d| {
+                let me = self.people[d.person].id;
+                d.engine.as_ref().is_some_and(|e| {
+                    e.chats().unwrap().iter().any(|c| {
+                        let owner = c.policy.as_ref().is_some_and(|p| p.is_owner(&me));
+                        c.group == g && c.state == State::Active && owner
+                    })
+                })
+            });
+            self.truth.had.insert(g, (people, knew.map(|d| d.id).collect()));
+        }
+        self.db.put_back(copy);
+        self.groups = self.groups.iter().copied().filter(|g| self.db.look(|t| t.lock_head(*g)).is_some()).collect();
+        self.counts.restored += 1;
+        if self.trace {
+            eprintln!("{} THE SERVER GOES BACK", self.now);
+        }
+        self.now += 1_000;
+        self.net.clear();
+        // What was closed for a past that is no more may be closed again for another one.
+        self.truth.published.clear();
+        for d in 0..self.devices.len() {
+            if self.devices[d].online {
+                self.connect(d);
+            }
+        }
     }
 
     fn clock(&self, d: usize) -> u64 {
@@ -331,6 +403,10 @@ impl World {
         }
         let (answer, notices) = self.db.serve(&self.service, self.devices[d].id, r.clone(), self.now)?;
         let answer = Response::from_bytes(&answer.to_bytes()).expect("an answer that cannot be read");
+        if self.trace {
+            let short = |t: String| t.chars().take(260).collect::<String>();
+            eprintln!("{} device {d}: {} -> {}", self.now, short(format!("{r:?}")), short(format!("{answer:?}")));
+        }
         if let (Request::CreateGroup(c), Response::Accepted(_)) = (&r, &answer) {
             self.groups.insert(c.group);
         }
@@ -498,7 +574,9 @@ impl World {
                 self.devices[d].online = !self.devices[d].online;
                 self.connect(d);
             }
-            _ => self.now += self.rng.draw() % if self.rng.chance(10) { 86_400_000 * 3 } else { 120_000 },
+            _ => {
+                self.now += self.rng.draw() % if self.rng.chance(10) { 86_400_000 * 3 } else { 120_000 };
+            }
         }
         Ok(())
     }
@@ -633,6 +711,16 @@ impl World {
         if chat.state == State::Halted {
             return Err(format!("it stopped: {:?}", e.troubles().unwrap()));
         }
+        // If a change of the group was lost with the server, whoever had read it comes in again, and what others wrote
+        // meanwhile with the older keys is closed to them. They are told.
+        // The same if the copy had key packages that were already used, and somebody added it with one of them.
+        let restored = self.counts.restored > 0;
+        let told = e.troubles().unwrap().iter().any(|t| {
+            let why =
+                ["the server went back", "a welcome that could not be opened"].iter().any(|w| t.what.starts_with(w));
+            restored && t.group == g && why
+        });
+        let readable = if told { from.max(chat.since) } else { from };
         let mine = e.messages(g, None, 1_000_000).unwrap();
         let seen: Vec<u64> = mine.iter().filter_map(|m| m.seq).collect();
         if seen.windows(2).any(|w| w[0] >= w[1]) {
@@ -640,7 +728,7 @@ impl World {
         }
         // A device that was taken out may never have heard of what was said just before.
         let last = if e.is_signed_out() { chat.cursor } else { until.unwrap_or(u64::MAX) };
-        let due = log.iter().filter(|(_, x)| !x.is_commit && x.seq > from && x.seq <= last);
+        let due = log.iter().filter(|(_, x)| !x.is_commit && x.seq > readable && x.seq <= last);
         let ids: BTreeMap<MessageId, &wire_core::Message> = mine.iter().map(|m| (m.id, m)).collect();
         for (by, x) in due {
             let Some((_, author, body)) = self.truth.written.get(&x.id) else { continue }; // the engine's own, never shown
@@ -660,6 +748,9 @@ impl World {
             self.counts.delivered += 1;
         }
         for m in &mine {
+            if restored && e.is_signed_out() {
+                break; // nobody tells it any more what became of what it said
+            }
             match m.seq {
                 Some(s) if !log.iter().any(|(_, x)| x.seq == s && x.id == m.id) => {
                     return Err("L8: shown as sent, and the server does not have it".into())
@@ -696,14 +787,35 @@ impl World {
             if m.seq.is_none() && !m.failed && chat.state == State::Active && !d.revoked && !alone {
                 return Err(format!("L9: a message is still waiting in {g:?} with everybody there"));
             }
-            if m.failed {
+            let private = chat.policy.as_ref().is_some_and(|p| p.kind != wire_policy::Kind::Channel);
+            if private && chat.state != State::Active && !d.revoked {
+                return Err(format!(
+                    "a private chat was left out: {:?} {:?}",
+                    chat.state,
+                    d.engine.as_ref().unwrap().troubles()
+                ));
+            }
+            if m.failed && self.counts.restored == 0 {
                 return Err("a good message was refused".into());
+            }
+        }
+        // Whoever was in a group when the server went back is in it again, if anybody who may let them in remembers.
+        for (g, (people, knew)) in self.truth.had.clone() {
+            let there: BTreeSet<_> =
+                self.db.look(|t| t.seats(g)).iter().filter(|s| s.until.is_none()).map(|s| s.account).collect();
+            let remembered = self.devices.iter().any(|d| !d.revoked && knew.contains(&d.id));
+            for a in people.iter().filter(|a| remembered && !there.contains(a)) {
+                let gone = |all: &BTreeMap<GroupId, BTreeSet<AccountId>>| all.get(&g).is_some_and(|l| l.contains(a));
+                let anybody = self.devices.iter().any(|d| !d.revoked && self.people[d.person].id == *a);
+                if anybody && !gone(&self.truth.left) && !gone(&self.truth.banned) {
+                    return Err(format!("R1: {a:?} was in {g:?} and the server went back; it is not in it any more"));
+                }
             }
         }
         // Every device of a person is in every group of that person, with nobody's help.
         for d in self.devices.iter().filter(|d| !d.revoked) {
             let me = self.people[d.person].id;
-            for h in self.db.look(|t| t.groups_of(me)) {
+            for (h, _) in self.db.look(|t| t.groups_of(me)) {
                 let gone = self.truth.left.get(&h.group).is_some_and(|l| l.contains(&me))
                     || self.truth.banned.get(&h.group).is_some_and(|l| l.contains(&me));
                 let seat = self.db.look(|t| t.seat(h.group, d.id));
@@ -723,6 +835,9 @@ impl World {
                 w == "this device was not let in"
                     || w == "a change that could not be made"
                     || w == "a group that is not there"
+                    || self.counts.restored > 0
+                        && (w == "the server went back to an older copy of itself"
+                            || w == "a welcome that could not be opened")
             };
             if let Some(t) = bad.iter().find(|t| !expected(&t.what)) {
                 return Err(format!("trouble without a cause: {t:?}"));
@@ -753,7 +868,20 @@ pub fn run_on(seed: u64, steps: usize, db: Store) -> Result<Counts, Broken> {
     for p in 0..people {
         w.new_device(p);
     }
-    for _ in 0..steps {
+    // In one world of each three the server is lost and put back from a copy, once or several times. The copy is made when
+    // there are chats already, and there is time to live after it.
+    let third = steps / 3;
+    let (mut copy, mut back) = (third + rng.below(third), usize::MAX);
+    let goes_back = seed.is_multiple_of(3);
+    for n in 0..steps {
+        if goes_back && n == copy {
+            w.copy();
+            back = n + 1 + rng.below(third);
+        }
+        if goes_back && n == back {
+            w.restore();
+            copy = n + 1 + rng.below(third);
+        }
         w.storm()?;
     }
     w.calm()?;

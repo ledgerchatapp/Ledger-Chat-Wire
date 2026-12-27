@@ -10,11 +10,12 @@ use openmls_rust_crypto::RustCrypto;
 use openmls_traits::signatures::{Signer, SignerError};
 use openmls_traits::{types::SignatureScheme, OpenMlsProvider};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use wire_policy::{
-    capabilities, check_commit, check_group, credential, member, CommitView, GroupPolicy, Kind, Member, SUITE,
+    capabilities, check_commit, check_group, credential, member, CommitView, GroupPolicy, Kind, Member,
+    MAX_GROUP_DEVICES, SUITE,
 };
-use wire_types::{wire_enum, Commit, GroupId, KeyPackages, Welcome, *};
+use wire_types::{wire_enum, wire_struct, Commit, GroupId, KeyPackages, Welcome, *};
 
 /// Epochs whose keys are kept for what was sealed just before a renewal. The server uses the same number.
 const PAST_EPOCHS: usize = 5;
@@ -33,6 +34,23 @@ wire_enum! {
         5 => LetGo(Leave),
         6 => SetRules(GroupPolicy),
     }
+}
+
+wire_struct! {
+    /// How a group was when the server went back to a copy from before. With this the group is put right again, and what
+    /// was written for those people does not reach others.
+    pub struct Before {
+        pub people: List<AccountId, MAX_GROUP_DEVICES>,
+        pub policy: GroupPolicy,
+        /// This device already asked for the changes that are missing.
+        pub asked: bool,
+    }
+}
+fn before_key(id: GroupId) -> String {
+    format!("before/{}", hex(&id.0))
+}
+pub(crate) fn ticket_key(id: GroupId) -> String {
+    format!("ticket/{}", hex(&id.0))
 }
 
 pub(crate) struct Me {
@@ -182,6 +200,12 @@ impl Tools {
     pub fn come_in(&mut self, db: &Connection, info: &JoinInfo) -> Res<()> {
         let id = info.group;
         let ticket = db::group(db, id)?.and_then(|r| r.ticket);
+        // The one it came in with the first time is good again if the server forgot that it had come in.
+        let ticket = if ticket.is_none() && Self::before(db, id)?.is_some() {
+            db::get_meta(db, &ticket_key(id))?
+        } else {
+            ticket
+        };
         let ticket = ticket
             .map(|t| Ticket::from_bytes(&t))
             .transpose()
@@ -395,9 +419,19 @@ impl Tools {
         if e.seq != row.cursor + 1 {
             db::trouble(db, id, row.cursor + 1, "the server left out part of the log")?;
         }
-        db.execute("UPDATE grp SET cursor = ?1 WHERE id = ?2", params![e.seq, id.0])?;
+        // Something of this device was in this place. The server does not give a place twice: it went back, and lost it.
+        let q = "SELECT EXISTS(SELECT 1 FROM message WHERE grp = ?1 AND device = ?2 AND seq = ?3 AND id <> ?4)";
+        if db.query_row(q, params![id.0, self.me.member.device.0, e.seq, e.id], |r| r.get(0))? {
+            self.forgot_mine(db, id, e.seq)?;
+        }
+        db::took(db, id, e.seq, e.id, e.accepted_at)?;
         if e.is_commit {
-            self.take_commit(db, id, e)
+            self.take_commit(db, id, e)?;
+            db.execute(
+                "UPDATE grp SET changed = ?1 WHERE id = ?2 AND state = 2 AND cursor = ?1",
+                params![e.seq, id.0],
+            )?;
+            Ok(())
         } else {
             self.take_message(db, id, e, now)
         }
@@ -414,6 +448,9 @@ impl Tools {
             let what = what.and_then(|w| Intent::from_bytes(&w).ok());
             if let Some(Intent::TakeOut(s)) = &what {
                 db::gone(db, id, s.statement.device)?;
+            }
+            if let Some(Intent::LetGo(l)) = &what {
+                Self::farewell(db, id, l)?;
             }
             db::drop_pending(db, id)?;
             return self.settle(db, id, !matches!(what, Some(Intent::Renew)));
@@ -480,6 +517,9 @@ impl Tools {
             self.forget(db, id)?;
             return db::put_group(db, id, State::Out, e.seq);
         }
+        for l in &evidence.leaves.0 {
+            Self::farewell(db, id, l)?;
+        }
         for s in &evidence.revocations.0 {
             db::revoke(db, s)?;
             db::gone(db, id, s.statement.device)?;
@@ -504,7 +544,180 @@ impl Tools {
                 want(db, id, &Intent::TakeOut(s.clone()), 0)?;
             }
         }
+        self.mend(db, id, &policy)
+    }
+
+    // ---- When the server is put back from a copy ------------------------------------------------------------------
+
+    fn farewell(db: &Connection, id: GroupId, l: &Leave) -> Res<()> {
+        db.execute("INSERT OR REPLACE INTO farewell VALUES(?1, ?2, ?3)", params![id.0, l.device.0, l.to_bytes()])?;
         Ok(())
+    }
+    pub fn before(db: &Connection, id: GroupId) -> Res<Option<Before>> {
+        Ok(db::get_meta(db, &before_key(id))?.and_then(|b| Before::from_bytes(&b).ok()))
+    }
+
+    /// What this device wrote and the server had from this place on goes again, in the order in which it was written and
+    /// before whatever was waiting. What others wrote is theirs to send: here it waits for its new place.
+    pub fn say_again(&mut self, db: &Connection, id: GroupId, lost: u64) -> Res<()> {
+        let me = self.me.member.device.0;
+        let mut q = db.prepare_cached(
+            "SELECT id, counter, sent_at, kind, body FROM message WHERE grp = ?1 AND device = ?2 AND seq >= ?3 ORDER BY counter",
+        )?;
+        let content = |r: &rusqlite::Row<'_>| {
+            Ok(Content {
+                id: r.get(0)?,
+                counter: r.get(1)?,
+                sent_at: r.get(2)?,
+                kind: r.get(3)?,
+                body: Blob(r.get(4)?),
+            })
+        };
+        let again: Vec<Content> = q.query_map(params![id.0, me, lost], content)?.collect::<Result<_, _>>()?;
+        let mut q = db.prepare_cached("SELECT id, content, again FROM outbox WHERE grp = ?1 ORDER BY n")?;
+        type Waiting = (MessageId, Vec<u8>, i64);
+        let waiting: Vec<Waiting> =
+            q.query_map([&id.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+        db.execute("DELETE FROM outbox WHERE grp = ?1", [&id.0])?;
+        let all = again.iter().map(|c| (c.id, c.padded(), 1)).chain(waiting);
+        for (name, content, again) in all {
+            let q = "INSERT INTO outbox(grp, id, content, again) VALUES(?1, ?2, ?3, ?4)";
+            db.execute(q, params![id.0, name, content, again])?;
+        }
+        db.execute(
+            "UPDATE message SET seq = NULL, accepted_at = NULL WHERE grp = ?1 AND seq >= ?2",
+            params![id.0, lost],
+        )?;
+        Ok(())
+    }
+    /// The server took something of this device from this place on, and has forgotten it.
+    pub fn forgot_mine(&mut self, db: &Connection, id: GroupId, from: u64) -> Res<()> {
+        let q = "SELECT EXISTS(SELECT 1 FROM message WHERE grp = ?1 AND device = ?2 AND seq >= ?3)";
+        if db.query_row(q, params![id.0, self.me.member.device.0, from], |r| r.get(0))? {
+            db::trouble(db, id, from, "the server went back to an older copy of itself")?;
+            self.say_again(db, id, from)?;
+        }
+        Ok(())
+    }
+
+    /// The server has nothing of what this device read after `fork`. What this device wrote since goes again, and if a
+    /// change of the group was lost, the device comes in again from what the server has. Without a `fork`, the server has
+    /// nothing of it: it does not have the group, or it has another one with the same name.
+    pub fn went_back(&mut self, db: &Connection, id: GroupId, fork: Option<u64>) -> Res<()> {
+        let Some(row) = db::group(db, id)?.filter(|r| r.state == State::Active) else { return Ok(()) };
+        if fork.is_some_and(|f| f >= row.cursor) {
+            return db::doubt(db, id, 0); // it has it all
+        }
+        let known = fork;
+        let fork = fork.unwrap_or(0);
+        db::trouble(db, id, fork, "the server went back to an older copy of itself")?;
+        if db::pending(db, id)?.is_some() {
+            self.undo_commit(db, id)?;
+        }
+        // Before the oldest name that is kept nothing is known, and it is not taken for lost.
+        let q = "SELECT min(seq) FROM taken WHERE grp = ?1";
+        let oldest: Option<u64> = db.query_row(q, [&id.0], |r| r.get(0))?;
+        let lost = (fork + 1).max(oldest.unwrap_or(row.cursor + 1));
+        self.say_again(db, id, lost)?;
+        db.execute("DELETE FROM taken WHERE grp = ?1 AND seq > ?2", params![id.0, fork])?;
+        // The keys of this device are still those of the group, if every change they come from is there.
+        if known.is_some() && fork >= row.changed {
+            let q = "UPDATE grp SET cursor = ?1, last = (SELECT id FROM taken WHERE grp = ?2 AND seq = ?1), doubt = 0 WHERE id = ?2";
+            db.execute(q, params![fork, id.0])?;
+            return Ok(());
+        }
+        let mut people: BTreeSet<AccountId> = self.members(db, id)?.iter().map(|m| m.account).collect();
+        let mut policy = self.policy(db, id)?;
+        if let Some(b) = Self::before(db, id)? {
+            // It went back again before this was over.
+            people.extend(b.people.0);
+            policy = if b.policy.generation > policy.generation { b.policy } else { policy };
+        }
+        let b = Before { people: List(people.into_iter().collect()), policy, asked: false };
+        db::set_meta(db, &before_key(id), &b.to_bytes())?;
+        self.forget(db, id)?;
+        db::put_group(db, id, State::Wanted, 0)
+    }
+
+    /// Opens again a group that the server no longer has at all. Only its owner can, because the name says whose it is.
+    /// False if this person is not.
+    pub fn open_again(&mut self, db: &Connection, id: GroupId) -> Res<bool> {
+        let me = self.me.member.account;
+        let Some(mut b) = Self::before(db, id)?.filter(|b| b.policy.is_owner(&me)) else { return Ok(false) };
+        self.open(db, &b.policy)?;
+        for a in b.people.0.iter().chain([&me]).filter(|a| !b.policy.banned.0.contains(a)) {
+            want(db, id, &Intent::Add(*a), 0)?;
+        }
+        b.asked = true;
+        db::set_meta(db, &before_key(id), &b.to_bytes())?;
+        Ok(true)
+    }
+
+    /// Who is in the group now although this device saw them go.
+    fn not_out_yet(db: &Connection, id: GroupId, b: &Before, all: &[Member]) -> Res<Vec<AccountId>> {
+        let mut q = db.prepare_cached("SELECT device FROM farewell WHERE grp = ?1")?;
+        let left: BTreeSet<DeviceId> = q.query_map([&id.0], |r| r.get(0).map(DeviceId))?.collect::<Result<_, _>>()?;
+        let out = |m: &&Member| {
+            b.policy.banned.0.contains(&m.account) || left.contains(&m.device) && !b.people.0.contains(&m.account)
+        };
+        Ok(all.iter().filter(out).map(|m| m.account).collect())
+    }
+
+    /// Asks again for the changes that the server lost, as far as this device may.
+    fn mend(&mut self, db: &Connection, id: GroupId, now: &GroupPolicy) -> Res<()> {
+        let all = self.members(db, id)?;
+        let Some(mut b) = Self::before(db, id)? else {
+            // Somebody who left and came back is no longer somebody who left.
+            for m in &all {
+                db.execute("DELETE FROM farewell WHERE grp = ?1 AND device = ?2", params![id.0, m.device.0])?;
+            }
+            return Ok(());
+        };
+        if b.asked || now.kind != Kind::Channel {
+            return Ok(());
+        }
+        let me = self.me.member.account;
+        let inside: BTreeSet<AccountId> = all.iter().map(|m| m.account).collect();
+        if now.is_admin(&me) {
+            let missing = b.policy.banned.0.iter().filter(|a| !now.banned.0.contains(a) && !now.is_owner(a));
+            missing.copied().collect::<Vec<_>>().iter().try_for_each(|a| want(db, id, &Intent::PutOut(*a), 0))?;
+            for a in b.people.0.iter().filter(|a| !inside.contains(a)) {
+                if !b.policy.banned.0.contains(a) && !now.banned.0.contains(a) {
+                    want(db, id, &Intent::Add(*a), 0)?;
+                }
+            }
+        }
+        if now.is_owner(&me) && b.policy.generation > now.generation {
+            let mut rules = b.policy.clone();
+            rules.banned.0.extend(now.banned.0.iter().filter(|a| !b.policy.banned.0.contains(a)));
+            want(db, id, &Intent::SetRules(rules), 0)?;
+        }
+        let mut q = db.prepare_cached("SELECT leave FROM farewell WHERE grp = ?1")?;
+        let left: Vec<Vec<u8>> = q.query_map([&id.0], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        for l in left.iter().filter_map(|l| Leave::from_bytes(l).ok()) {
+            if all.iter().any(|m| m.device == l.device && !b.people.0.contains(&m.account)) {
+                want(db, id, &Intent::LetGo(l), 0)?;
+            }
+        }
+        b.asked = true;
+        db::set_meta(db, &before_key(id), &b.to_bytes())
+    }
+
+    /// Whether the group is as it was when its people wrote what waits here. While somebody that this device saw go is
+    /// still inside, nothing is said there. If there is somebody new, what was already said once is not said to them: it
+    /// stays in sight as not arrived, and the person decides.
+    pub fn may_speak(&mut self, db: &Connection, id: GroupId, policy: &GroupPolicy, all: &[Member]) -> Res<bool> {
+        let Some(b) = Self::before(db, id)? else { return Ok(true) };
+        if policy.kind == Kind::Channel {
+            if !Self::not_out_yet(db, id, &b, all)?.is_empty() {
+                return Ok(false);
+            }
+            if all.iter().any(|m| !b.people.0.contains(&m.account)) {
+                db.execute("DELETE FROM outbox WHERE grp = ?1 AND again = 1", [&id.0])?;
+            }
+        }
+        db::drop_meta(db, &before_key(id))?;
+        Ok(true)
     }
 
     fn take_message(&mut self, db: &Connection, id: GroupId, e: &Entry, now: u64) -> Res<()> {
@@ -562,7 +775,8 @@ impl Tools {
             return Ok(());
         }
         let q = "INSERT INTO message(grp, id, device, account, counter, sent_at, accepted_at, seq, kind, body)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING";
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT DO UPDATE SET seq = ?8, accepted_at = ?7 WHERE seq IS NULL";
         db.execute(
             q,
             params![

@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS key_package(
 CREATE INDEX IF NOT EXISTS key_package_free ON key_package(device, n) WHERE bytes IS NOT NULL;
 CREATE TABLE IF NOT EXISTS grp(
   id BYTEA PRIMARY KEY, epoch BIGINT NOT NULL, roster_epoch BIGINT NOT NULL, last_seq BIGINT NOT NULL,
-  by_name BOOLEAN NOT NULL, creator BYTEA NOT NULL, group_info BYTEA NOT NULL, tree BYTEA NOT NULL);
+  by_name BOOLEAN NOT NULL, opened BYTEA NOT NULL, group_info BYTEA NOT NULL, tree BYTEA NOT NULL, last BYTEA NOT NULL);
 -- By days: what expires goes away a whole day at a time, and the disk is given back.
 CREATE TABLE IF NOT EXISTS entry(
   day INT NOT NULL, grp BYTEA NOT NULL, seq BIGINT NOT NULL, accepted_at BIGINT NOT NULL, is_commit BOOLEAN NOT NULL,

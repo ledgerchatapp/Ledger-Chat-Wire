@@ -125,9 +125,10 @@ fn seat(r: &Row) -> Stored<Seat> {
 
 fn group_row(group: GroupId, r: &Row) -> Stored<GroupRow> {
     let (epoch, roster_epoch, last_seq) = (u(r, 0)?, u(r, 1)?, u(r, 2)?);
-    let (by_name, creator) = (r.try_get(3)?, DeviceId(id(r, 4)?));
+    let (by_name, opened) = (r.try_get(3)?, r.try_get::<_, &[u8]>(4)?.try_into().map_err(odd)?);
     let (group_info, tree) = (r.try_get(5)?, r.try_get(6)?);
-    Ok(GroupRow { id: group, epoch, roster_epoch, last_seq, by_name, creator, group_info, tree })
+    let last = r.try_get::<_, &[u8]>(7)?.try_into().map_err(odd)?;
+    Ok(GroupRow { id: group, epoch, roster_epoch, last_seq, last, by_name, opened, group_info, tree })
 }
 
 impl Tx for PgTx<'_> {
@@ -180,27 +181,31 @@ impl Tx for PgTx<'_> {
         Ok(r.map(|r| r.try_get(0)).transpose()?)
     }
     fn lock_group(&mut self, group: GroupId) -> Stored<Option<GroupRow>> {
-        let q = "SELECT epoch, roster_epoch, last_seq, by_name, creator, group_info, tree FROM grp WHERE id = $1 FOR UPDATE";
+        let q = "SELECT epoch, roster_epoch, last_seq, by_name, opened, group_info, tree, last FROM grp WHERE id = $1 FOR UPDATE";
         self.0.query_opt(q, &[&&group.0[..]])?.map(|r| group_row(group, &r)).transpose()
     }
     fn lock_head(&mut self, group: GroupId) -> Stored<Option<GroupRow>> {
-        let q = "SELECT epoch, roster_epoch, last_seq, by_name, creator, ''::bytea, ''::bytea FROM grp WHERE id = $1 FOR UPDATE";
+        let q = "SELECT epoch, roster_epoch, last_seq, by_name, opened, ''::bytea, ''::bytea, last FROM grp WHERE id = $1 FOR UPDATE";
         self.0.query_opt(q, &[&&group.0[..]])?.map(|r| group_row(group, &r)).transpose()
     }
     fn insert_group(&mut self, g: &GroupRow) -> Stored<bool> {
-        let q = "INSERT INTO grp VALUES($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING";
+        let q = "INSERT INTO grp VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING";
         let v = [n(g.epoch), n(g.roster_epoch), n(g.last_seq)];
         let id = &g.id.0[..];
-        Ok(self.0.execute(q, &[&id, &v[0], &v[1], &v[2], &g.by_name, &&g.creator.0[..], &g.group_info, &g.tree])? == 1)
+        let (opened, last) = (&g.opened[..], &g.last[..]);
+        let row: [&(dyn postgres::types::ToSql + Sync); 9] =
+            [&id, &v[0], &v[1], &v[2], &g.by_name, &opened, &g.group_info, &g.tree, &last];
+        Ok(self.0.execute(q, &row)? == 1)
     }
     fn update_group(&mut self, g: &GroupRow) -> Stored<()> {
         let v = [n(g.epoch), n(g.roster_epoch), n(g.last_seq)];
-        let q = "UPDATE grp SET epoch = $2, roster_epoch = $3, last_seq = $4, group_info = $5, tree = $6 WHERE id = $1";
-        self.0.execute(q, &[&&g.id.0[..], &v[0], &v[1], &v[2], &g.group_info, &g.tree])?;
+        let q = "UPDATE grp SET epoch = $2, roster_epoch = $3, last_seq = $4, group_info = $5, tree = $6, last = $7 WHERE id = $1";
+        self.0.execute(q, &[&&g.id.0[..], &v[0], &v[1], &v[2], &g.group_info, &g.tree, &&g.last[..]])?;
         Ok(())
     }
     fn count_entries(&mut self, g: &GroupRow) -> Stored<()> {
-        self.0.execute("UPDATE grp SET last_seq = $2 WHERE id = $1", &[&&g.id.0[..], &n(g.last_seq)])?;
+        let q = "UPDATE grp SET last_seq = $2, last = $3 WHERE id = $1";
+        self.0.execute(q, &[&&g.id.0[..], &n(g.last_seq), &&g.last[..]])?;
         Ok(())
     }
     fn append(&mut self, group: GroupId, by: DeviceId, e: &Entry) -> Stored<()> {
@@ -214,6 +219,23 @@ impl Tx for PgTx<'_> {
     fn find(&mut self, group: GroupId, by: DeviceId, mid: MessageId) -> Stored<Option<u64>> {
         let q = "SELECT seq FROM entry WHERE grp = $1 AND device = $2 AND id = $3";
         self.0.query_opt(q, &[&&group.0[..], &&by.0[..], &&mid[..]])?.map(|r| u(&r, 0)).transpose()
+    }
+    fn named(&mut self, group: GroupId, seq: u64) -> Stored<Option<MessageId>> {
+        let r = if seq == 0 {
+            self.0.query_opt("SELECT opened FROM grp WHERE id = $1", &[&&group.0[..]])?
+        } else {
+            self.0.query_opt("SELECT id FROM entry WHERE grp = $1 AND seq = $2", &[&&group.0[..], &n(seq)])?
+        };
+        r.map(|r| r.try_get::<_, &[u8]>(0)?.try_into().map_err(odd)).transpose()
+    }
+    fn common(&mut self, group: GroupId, places: &[Place]) -> Stored<Option<u64>> {
+        let seqs: Vec<i64> = places.iter().map(|p| n(p.seq)).collect();
+        let ids: Vec<&[u8]> = places.iter().map(|p| &p.id[..]).collect();
+        let q = "SELECT max(p.seq) FROM unnest($2::bigint[], $3::bytea[]) p(seq, id)
+                 WHERE EXISTS(SELECT 1 FROM entry e WHERE e.grp = $1 AND e.seq = p.seq AND e.id = p.id)
+                    OR p.seq = 0 AND EXISTS(SELECT 1 FROM grp g WHERE g.id = $1 AND g.opened = p.id)";
+        let last = self.0.query_one(q, &[&&group.0[..], &seqs, &ids])?.try_get::<_, Option<i64>>(0)?;
+        last.map(u64::try_from).transpose().map_err(odd)
     }
     fn read(&mut self, group: GroupId, who: DeviceId, after: u64, until: u64, limit: usize) -> Stored<Vec<Entry>> {
         let q = "SELECT seq, accepted_at, is_commit, id, bytes, device = $5 FROM entry WHERE grp = $1 AND seq > $2 AND seq <= $3 ORDER BY seq LIMIT $4";
@@ -249,19 +271,23 @@ impl Tx for PgTx<'_> {
         let q = "SELECT 1 FROM person WHERE account = $1 AND grp = $2";
         Ok(self.0.query_opt(q, &[&&account.0[..], &&group.0[..]])?.is_some())
     }
-    fn groups_of(&mut self, account: AccountId) -> Stored<Vec<GroupHead>> {
-        let q = "SELECT g.id, g.last_seq FROM person p JOIN grp g ON g.id = p.grp WHERE p.account = $1 ORDER BY g.id LIMIT $2";
+    fn groups_of(&mut self, account: AccountId) -> Stored<Vec<(GroupHead, MessageId)>> {
+        let q = "SELECT g.id, g.last_seq, g.last FROM person p JOIN grp g ON g.id = p.grp WHERE p.account = $1 ORDER BY g.id LIMIT $2";
         let rows = self.0.query(q, &[&&account.0[..], &(MAX_GROUPS as i64)])?;
-        rows.iter().map(|r| Ok(GroupHead { group: GroupId(id(r, 0)?), last_seq: u(r, 1)? })).collect()
+        let group = |r: &Row| {
+            let last = r.try_get::<_, &[u8]>(2)?.try_into().map_err(odd)?;
+            Ok((GroupHead { group: GroupId(id(r, 0)?), last_seq: u(r, 1)? }, last))
+        };
+        rows.iter().map(group).collect()
     }
     fn gone(&mut self, group: GroupId) -> Stored<Vec<AccountId>> {
         let q = "SELECT DISTINCT s.account FROM seat s JOIN device d ON d.id = s.device WHERE s.grp = $1 AND s.until_seq IS NULL AND NOT d.active";
         self.0.query(q, &[&&group.0[..]])?.iter().map(|r| Ok(AccountId(id(r, 0)?))).collect()
     }
-    fn add_welcome(&mut self, device: DeviceId, group: GroupId, seq: u64, welcome: &[u8], tree: &[u8]) -> Stored<()> {
-        let q = "WITH d AS (UPDATE device SET welcomes = welcomes + 1 WHERE id = $1 RETURNING welcomes)
+    fn add_welcome(&mut self, device: DeviceId, w: &NewWelcome<'_>, now_ms: u64) -> Stored<()> {
+        let q = "WITH d AS (UPDATE device SET welcomes = greatest(welcomes + 1, $6) WHERE id = $1 RETURNING welcomes)
                  INSERT INTO welcome SELECT $1, d.welcomes, $2, $3, $4, $5 FROM d";
-        self.0.execute(q, &[&&device.0[..], &&group.0[..], &n(seq), &welcome, &tree])?;
+        self.0.execute(q, &[&&device.0[..], &&w.group.0[..], &n(w.seq), &w.welcome, &w.tree, &n(now_ms)])?;
         Ok(())
     }
     fn has_welcome(&mut self, device: DeviceId, group: GroupId) -> Stored<bool> {

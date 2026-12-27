@@ -30,6 +30,13 @@ MUTANTS = [
      "if let Some(seq) = tx.find(p.group, me.device, m.id)? {", "if let (Some(seq), false) = (tx.find(p.group, me.device, m.id)?, true) {"),
     ("the server lets a device in twice", f"{SERVER}/lib.rs", "&& tx.has_welcome(me.device, c.group)?", "&& false"),
     ("a commit of an older epoch is taken", f"{SERVER}/lib.rs", "if message.epoch().as_u64() < row.epoch {", "if false {"),
+    ("copy: a server that went back is not noticed", f"{CORE}/engine.rs",
+     "if g.head.last_seq < r.cursor || g.head.last_seq == r.cursor && other {", "if other && false {"),
+    ("copy: what the server lost is not said again", f"{CORE}/group.rs", "q.query_map(params![id.0, me, lost], content)?", "q.query_map(params![id.0, me, i64::MAX], content)?"),
+    ("copy: it speaks in front of somebody it saw go", f"{CORE}/group.rs", "if !Self::not_out_yet(db, id, &b, all)?.is_empty() {", "if false {"),
+    ("copy: the server is not told again who is out", f"{CORE}/engine.rs", "self.ask.retell = db::revocations(clean(&self.db)?)?.into_values().collect();", ""),
+    ("copy: another group with the same name passes for the one that was lost", f"{SERVER}/lib.rs", "r.opened == opened", "r.opened.len() == opened.len()"),
+    ("copy: a welcome gets a number that was already confirmed", f"{SERVER}/mem.rs", "now_ms.max(self.welcome_number + 1)", "self.welcome_number + 1"),
     ("the other devices are not told of a new group", f"{SERVER}/lib.rs", "notices.push((d, Push::Group(GroupHead { group: row.id, last_seq: row.last_seq })));", ""),
 ]
 

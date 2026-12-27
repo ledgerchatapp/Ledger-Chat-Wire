@@ -340,7 +340,7 @@ fn a_stranger_let_in_by_the_server_stops_everybody() {
     });
     for e in [&mut a, &mut b] {
         e.heard(&Push::Group(GroupHead { group: g, last_seq: at })).unwrap();
-        let r = Request::Fetch(Fetch { group: g, after: at - 1 });
+        let r = Request::Fetch(Fetch { group: g, after: at - 1, last: MessageId::default() });
         let answer = s.ask(e.me().device, r.clone());
         e.handle(&r, inject(&r, answer), NOW).unwrap();
         assert_eq!(state(e, g), State::Halted);
@@ -364,7 +364,7 @@ fn nobody_can_ask_who_talks_to_whom() {
     let ask = |group: GroupId| {
         vec![
             Request::GetJoinInfo(group),
-            Request::Fetch(Fetch { group, after: 0 }),
+            Request::Fetch(Fetch { group, after: 0, last: MessageId::default() }),
             Request::Publish(Publish {
                 group,
                 messages: List(vec![Sealed { id: [1; 16], bytes: Blob(sealed.bytes.0.clone()) }]),
@@ -499,7 +499,7 @@ fn without_a_statement_there_is_no_service() {
     let nobody = DeviceId([1; 32]);
     for r in [
         Request::ListGroups,
-        Request::Fetch(Fetch { group: g, after: 0 }),
+        Request::Fetch(Fetch { group: g, after: 0, last: MessageId::default() }),
         Request::ClaimKeyPackages(a.me().account),
         Request::FetchWelcomes(0),
     ] {
@@ -508,4 +508,128 @@ fn without_a_statement_there_is_no_service() {
     // Somebody else's good statement does not make this device theirs.
     let Response::Chain(chain) = s.ask(a.me().device, Request::GetChain(a.me().account)) else { panic!() };
     assert_eq!(s.ask(nobody, Request::Register(Register { chain })), Response::Refused(Refusal::NotAllowed));
+}
+
+// ---- V-15: the server is put back from a copy made some time ago --------------------------------------------------
+
+fn again(s: &mut Server, copy: &MemDb, all: &mut [&mut Engine]) {
+    s.db = copy.clone();
+    for e in all.iter_mut() {
+        e.connected();
+    }
+    s.honest(all);
+}
+fn commits(s: &Server, g: GroupId) -> usize {
+    s.db.log_of(g).iter().filter(|e| e.1.is_commit).count()
+}
+
+/// Only words were lost. They go again, and nobody has to come in again.
+#[test]
+fn what_the_server_lost_is_said_again() {
+    let mut s = Server::default();
+    let (mut a, mut b, mut c, g) = three(&mut s);
+    let copy = s.db.clone();
+    a.send(g, 1, b"one", NOW).unwrap();
+    s.honest(&mut [&mut a, &mut b]);
+    b.send(g, 1, b"two", NOW).unwrap();
+    s.honest(&mut [&mut b, &mut a]);
+    // `c` had not read them. `b` writes something more that never left.
+    b.send(g, 1, b"three", NOW).unwrap();
+    let before = commits(&s, g);
+    again(&mut s, &copy, &mut [&mut c, &mut b, &mut a]);
+    assert_eq!(commits(&s, g), before);
+    let all = texts(&c, g);
+    assert_eq!(all.len(), 6);
+    assert_eq!(texts(&a, g), all);
+    assert_eq!(texts(&b, g), all);
+    let at = |t: &str| all.iter().position(|x| x == t).unwrap();
+    assert!(at("two") < at("three"));
+    assert!(troubles(&c).is_empty(), "{:?}", troubles(&c));
+    assert_eq!(troubles(&a), ["the server went back to an older copy of itself"]);
+}
+
+/// Somebody was put out after the copy was made, and is in again. Until the owner puts them out again nobody says
+/// anything there, and what had been said without them does not reach them.
+#[test]
+fn whoever_was_put_out_does_not_come_back_with_the_copy() {
+    let mut s = Server::default();
+    let (mut a, mut b, mut c, g) = three(&mut s);
+    let copy = s.db.clone();
+    let thief = c.me().account;
+    a.put_out(g, thief).unwrap();
+    s.honest(&mut [&mut a, &mut b, &mut c]);
+    b.send(g, 1, b"now that they are gone", NOW).unwrap();
+    s.honest(&mut [&mut b, &mut a, &mut c]);
+    assert_eq!(state(&c, g), State::Out);
+    s.db = copy.clone();
+    b.connected();
+    s.honest(&mut [&mut b]);
+    let said = |s: &Server| s.db.log_of(g).iter().filter(|e| !e.1.is_commit).count();
+    let words = said(&s);
+    b.send(g, 1, b"and this neither", NOW).unwrap();
+    s.honest(&mut [&mut b]);
+    assert_eq!(said(&s), words, "it spoke in front of somebody it had seen go");
+    a.connected();
+    s.honest(&mut [&mut a, &mut b]);
+    assert!(a.members(g).unwrap().iter().all(|m| m.account != thief));
+    assert!(
+        texts(&a, g).ends_with(&["now that they are gone".into(), "and this neither".into()]),
+        "{:?}",
+        texts(&a, g)
+    );
+}
+
+/// People who came in and groups that were opened after the copy was made.
+#[test]
+fn what_was_opened_after_the_copy_is_opened_again() {
+    let mut s = Server::default();
+    let (mut a, mut b, mut c) = (engine(1), engine(2), engine(3));
+    s.honest(&mut [&mut a, &mut b, &mut c]);
+    let copy = s.db.clone();
+    let g = a.open_channel().unwrap();
+    s.honest(&mut [&mut a]);
+    a.add(g, b.me().account).unwrap();
+    s.honest(&mut [&mut a, &mut b]);
+    let d = b.open_dm(c.me().account).unwrap();
+    s.honest(&mut [&mut b, &mut c]);
+    b.send(g, 1, b"in the channel", NOW).unwrap();
+    c.send(d, 1, b"in private", NOW).unwrap();
+    s.honest(&mut [&mut a, &mut b, &mut c]);
+    again(&mut s, &copy, &mut [&mut b, &mut c, &mut a]);
+    s.honest(&mut [&mut b, &mut c, &mut a]);
+    for (e, g, t) in
+        [(&a, g, "in the channel"), (&b, g, "in the channel"), (&b, d, "in private"), (&c, d, "in private")]
+    {
+        assert_eq!(state(e, g), State::Active);
+        assert_eq!(texts(e, g), [t]);
+    }
+}
+
+/// A device that was taken out after the copy was made: the server hears it again from the others.
+#[test]
+fn a_device_taken_out_does_not_come_back_with_the_copy() {
+    let mut s = Server::default();
+    let (mut a, mut b, g) = two(&mut s);
+    let known = match s.ask(a.me().device, Request::GetChain(a.me().account)) {
+        Response::Chain(c) => c.0,
+        _ => panic!(),
+    };
+    let setup = Setup::open(Connection::open_in_memory().unwrap(), randomness(77)).unwrap();
+    let st = setup.statement(address_of(account(1).verifying_key()), &known, NOW).unwrap();
+    let mut stolen = setup.admit(&[known.as_slice(), &[sign(&account(1), st)]].concat()).unwrap();
+    s.honest(&mut [&mut stolen, &mut a, &mut b]);
+    assert_eq!(state(&stolen, g), State::Active);
+    let copy = s.db.clone();
+    let bye = sign(&account(1), a.goodbye_to(stolen.me().device, NOW).unwrap());
+    let chain = [a.chain(), &[bye]].concat();
+    a.say(&chain).unwrap();
+    s.honest(&mut [&mut a, &mut b]);
+    // The account's own device does not come back at once: its contact is enough.
+    s.db = copy;
+    b.connected();
+    s.honest(&mut [&mut b]);
+    assert!(b.members(g).unwrap().iter().all(|m| m.device != stolen.me().device));
+    stolen.connected();
+    s.honest(&mut [&mut stolen]);
+    assert!(stolen.is_signed_out());
 }

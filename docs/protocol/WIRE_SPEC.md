@@ -100,6 +100,21 @@ The server gives each group one order without gaps, holding its row while it wri
 
 **A device taken out of its account** stops being served at once. Whoever is connected takes it out of each group, with the statement as evidence. A commit that it made before is still good: only what the group's own log says counts, and not what a device heard by another way.
 
+### When the server is put back from a copy
+
+Then the devices are ahead of the server, and it does not know. They notice, each group on its own:
+
+1. **Noticing.** With its groups the server says the number and the name of the last entry of each. A device that has read further, or has another name in that place, knows that the server went back. So does one that asks for what follows an entry which is not there. A server that is ahead of the *device* says so too (`WentBack`), and nothing is written until it is cleared up.
+2. **How far.** Every device keeps the names of what it read in the last 30 days. It sends them, newest first, and the server answers which is the last that it has (`Common`). The opening of a group is its entry 0, so that two groups opened with one name are told apart.
+3. **What it wrote** after that point goes again, in its order, with the same names. Who already had it keeps one.
+4. **The group.** If no change of the group was lost, nothing else happens: the keys are still good. If one was, the device comes in again by itself from what the server has. If the server does not have the group at all, a person whose name is in it opens it again.
+5. **Putting it right.** Each device remembers who was in the group and its rules. The owner and the admins ask again for what is missing: they put out whoever had been put out, let in whoever had come in, and set the rules. Statements that take a device out of its account are told again by anybody who has them.
+6. **Silence until then.** While somebody that a device saw go is inside again, it says nothing there. And what was written for the people of before is not sent to anybody new: it stays in sight as not arrived, and the person decides.
+
+What cannot be saved: what others write, with the keys from before, between the return of the server and that of a device that had lost a change. It is minutes, and the device says so. And if nobody who had read something comes back, it is lost with the server.
+
+Welcomes are numbered with the hour, so a number that a device confirmed is never given again.
+
 ## 7. The connection
 
 A WebSocket. The server says its name and 32 random bytes. The device answers with two things: the token that the web app signs for a signed-in person (ES256, ten minutes, audience `wire`, claim `acc` with the account), and its own signature over the greeting. With one of the two there is no way in. The public keys of the tokens are written in the server's configuration: it downloads nothing, and if the web app is down messages go on.
@@ -132,11 +147,12 @@ The way in that a commit leaves for the next one has a key that only members can
 5. There is one commit for each epoch, and no gaps in the log.
 6. Who leaves reads nothing after; who comes reads nothing before.
 7. A message is sealed once in each epoch.
-8. What is shown as sent is on the server.
+8. What is shown as sent is on the server. If the server went back, it goes back to waiting and is sent again.
 9. What was written is somewhere that the person can see: sent, waiting or refused.
 10. Two people have one private chat.
 11. Nobody is in a group without being allowed.
-12. All of that holds if the program dies at any point of any write, or the disk fails there and the program goes on.
+12. In one world of each three the server is lost and put back from an old copy, once or several times, and all of the above still holds. Whoever was in a group is in it again, if a device of its owner remembers.
+13. All of that holds if the program dies at any point of any write, or the disk fails there and the program goes on.
 
 `engine/mutants.py` removes the protections one at a time and checks that some law breaks.
 
@@ -151,3 +167,4 @@ The network name in the statements ends with the version. A server or a device t
 - **History of the old engine**, read by our own reader.
 - **The log of accounts**, open to everybody, so that a server that shows one chain to some and another to others is caught (`docs/security/NAME_TRANSPARENCY.md`).
 - **Proof of a reported message**, for moderation.
+- **Key packages after a copy.** A copy of the server can have some that were already used. Whoever is let in with one cannot open its welcome and comes in by itself, without what was said in between. Each device should say which ones it still has.

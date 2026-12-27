@@ -8,12 +8,16 @@ use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
 use openmls_traits::OpenMlsProvider;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
-use wire_types::{DeviceId, GroupId, SignedStatement, Wire};
+use wire_types::{DeviceId, GroupId, Place, SignedStatement, Wire, MAX_PLACES};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS grp(id BLOB PRIMARY KEY, state INTEGER NOT NULL, cursor INTEGER NOT NULL DEFAULT 0,
-  counter INTEGER NOT NULL DEFAULT 0, policy BLOB, ticket BLOB) WITHOUT ROWID;
+  counter INTEGER NOT NULL DEFAULT 0, policy BLOB, ticket BLOB, last BLOB, changed INTEGER NOT NULL DEFAULT 0,
+  since INTEGER NOT NULL DEFAULT 0,  doubt INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS taken(grp BLOB NOT NULL, seq INTEGER NOT NULL, id BLOB NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY(grp, seq)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS farewell(grp BLOB NOT NULL, device BLOB NOT NULL, leave BLOB NOT NULL, PRIMARY KEY(grp, device)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS intent(n INTEGER PRIMARY KEY AUTOINCREMENT, grp BLOB NOT NULL, what BLOB NOT NULL,
   retry_at INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, UNIQUE(grp, what));
 CREATE TABLE IF NOT EXISTS pending(grp BLOB PRIMARY KEY, id BLOB NOT NULL, request BLOB NOT NULL, intent INTEGER) WITHOUT ROWID;
@@ -22,7 +26,7 @@ CREATE TABLE IF NOT EXISTS message(grp BLOB NOT NULL, id BLOB NOT NULL, device B
   body BLOB NOT NULL, PRIMARY KEY(grp, device, id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS message_order ON message(grp, seq);
 CREATE TABLE IF NOT EXISTS outbox(n INTEGER PRIMARY KEY AUTOINCREMENT, grp BLOB NOT NULL, id BLOB NOT NULL UNIQUE,
-  content BLOB NOT NULL, sealed BLOB, epoch INTEGER);
+  content BLOB NOT NULL, sealed BLOB, epoch INTEGER, again INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS outbox_order ON outbox(grp, n);
 CREATE TABLE IF NOT EXISTS heard(grp BLOB NOT NULL, device BLOB NOT NULL, counter INTEGER NOT NULL, PRIMARY KEY(grp, device)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS trouble(n INTEGER PRIMARY KEY AUTOINCREMENT, grp BLOB NOT NULL, seq INTEGER NOT NULL, what TEXT NOT NULL);
@@ -132,12 +136,22 @@ pub(crate) struct Row {
     pub state: State,
     pub cursor: u64,
     pub ticket: Option<Vec<u8>>,
+    /// The name of the entry where the cursor is, if this device saw it.
+    pub last: Option<[u8; 16]>,
+    /// Where the last change that this device's keys come from is.
+    pub changed: u64,
+    /// Where this device came in the last time.
+    pub since: u64,
+    /// The server seems to have gone back. What it still has is looked for from here down.
+    pub doubt: u64,
 }
 
 pub(crate) fn group(db: &Connection, id: GroupId) -> Res<Option<Row>> {
-    let q = "SELECT state, cursor, ticket FROM grp WHERE id = ?1";
-    let row =
-        |r: &rusqlite::Row<'_>| Ok(Row { id, state: State::from(r.get(0)?), cursor: r.get(1)?, ticket: r.get(2)? });
+    let q = "SELECT state, cursor, ticket, last, changed, doubt, since FROM grp WHERE id = ?1";
+    let row = |r: &rusqlite::Row<'_>| {
+        let (state, cursor, ticket) = (State::from(r.get(0)?), r.get(1)?, r.get(2)?);
+        Ok(Row { id, state, cursor, ticket, last: r.get(3)?, changed: r.get(4)?, doubt: r.get(5)?, since: r.get(6)? })
+    };
     Ok(db.query_row(q, [&id.0], row).optional()?)
 }
 pub(crate) fn groups_in(db: &Connection, state: State) -> Res<Vec<GroupId>> {
@@ -146,11 +160,34 @@ pub(crate) fn groups_in(db: &Connection, state: State) -> Res<Vec<GroupId>> {
     Ok(ids)
 }
 pub(crate) fn put_group(db: &Connection, id: GroupId, state: State, cursor: u64) -> Res<()> {
-    let q =
-        "INSERT INTO grp(id, state, cursor) VALUES(?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET state = ?2, cursor = ?3";
+    let q = "INSERT INTO grp(id, state, cursor, changed, since) VALUES(?1, ?2, ?3, ?3, ?3)
+             ON CONFLICT(id) DO UPDATE SET state = ?2, cursor = ?3, changed = ?3, since = ?3, last = NULL, doubt = 0";
     db.execute(q, params![id.0, state as i64, cursor])?;
     Ok(())
 }
+/// This device has read an entry. The names of the last month are kept: with them it can tell how much of what it read a
+/// server that went back still has.
+pub(crate) fn took(db: &Connection, id: GroupId, seq: u64, name: [u8; 16], at: u64) -> Res<()> {
+    db.execute("UPDATE grp SET cursor = ?1, last = ?2 WHERE id = ?3", params![seq, name, id.0])?;
+    db.execute("INSERT OR REPLACE INTO taken VALUES(?1, ?2, ?3, ?4)", params![id.0, seq, name, at])?;
+    Ok(())
+}
+pub(crate) fn in_doubt(db: &Connection) -> Res<Option<(GroupId, u64)>> {
+    let q = "SELECT id, doubt FROM grp WHERE doubt > 0 AND state = 2 ORDER BY id LIMIT 1";
+    Ok(db.query_row(q, [], |r| Ok((GroupId(r.get(0)?), r.get(1)?))).optional()?)
+}
+pub(crate) fn doubt(db: &Connection, id: GroupId, below: u64) -> Res<()> {
+    db.execute("UPDATE grp SET doubt = ?1 WHERE id = ?2", params![below, id.0])?;
+    Ok(())
+}
+pub(crate) fn taken_below(db: &Connection, id: GroupId, below: u64) -> Res<Vec<Place>> {
+    let mut q =
+        db.prepare_cached("SELECT seq, id FROM taken WHERE grp = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3")?;
+    let place = |r: &rusqlite::Row<'_>| Ok(Place { seq: r.get(0)?, id: r.get(1)? });
+    let all = q.query_map(params![id.0, below, MAX_PLACES as i64], place)?.collect::<Result<_, _>>()?;
+    Ok(all)
+}
+
 pub(crate) fn trouble(db: &Connection, id: GroupId, seq: u64, what: &str) -> Res<()> {
     db.execute("INSERT INTO trouble(grp, seq, what) VALUES(?1, ?2, ?3)", params![id.0, seq, what])?;
     Ok(())
