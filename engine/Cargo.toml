@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Exact versions on purpose: the group encryption is what everything else rests on.
+[workspace.dependencies]
+openmls = { version = "=0.10.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = "=0.7.0"
+openmls_rust_crypto = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_sqlite_storage = "=0.4.0"
+openmls_memory_storage = "=0.7.0"
+ed25519-dalek = "=3.0.0"
+k256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
+sha2 = "=0.11.3"
+sha3 = "=0.12.0"
+wire-types = { path = "crates/wire-types" }
+wire-policy = { path = "crates/wire-policy" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+overflow-checks = true
