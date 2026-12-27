@@ -83,8 +83,9 @@ impl App {
                     "in": matches!(self.who, Who::In(_)) && !self.out_of_account, "on": self.is_on(), "idle": self.is_idle(),
                 }));
             }
-            // The person did not sign, and wants to now.
+            // The person wants this device in. Also after they did not sign: it is asked again.
             "signIn" => {
+                self.wants_in = true;
                 self.say_what_to_sign(now);
                 return Ok(Value::Null);
             }
@@ -248,9 +249,11 @@ impl App {
         s.verify().map_err(|_| "the signature is not of this account")?;
         let longer = [chain.as_slice(), &[s]].concat();
         match &mut self.who {
-            Who::New(_, c) => {
-                *c = Some(longer);
-                self.say_what_to_sign(now);
+            // Said to the server at once: until this device is in, nothing of it is kept here.
+            Who::New(..) => {
+                if let Some(s) = longer.last() {
+                    self.errands.push_back(Request::AppendStatement(s.clone()));
+                }
             }
             Who::In(e) => e.say(&longer).map_err(text)?,
             Who::Nobody => {}

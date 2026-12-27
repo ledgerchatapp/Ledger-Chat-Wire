@@ -806,10 +806,10 @@ impl Tools {
             KIND_PROFILE if extra::take_profile(db, id, &policy, &c.body.0, e.accepted_at)? => {
                 self.news.push(News::Group(id));
             }
-            KIND_SETTINGS if policy.kind == Kind::OwnDevices => {
-                if extra::take_settings(db, id, &c.body.0, e.accepted_at)? {
-                    self.news.push(News::Settings);
-                }
+            KIND_SETTINGS
+                if policy.kind == Kind::OwnDevices && extra::take_settings(db, id, &c.body.0, e.accepted_at)? =>
+            {
+                self.news.push(News::Settings);
             }
             _ => {}
         }

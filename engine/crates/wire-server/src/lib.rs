@@ -89,10 +89,15 @@ impl Service {
             // there. A chain is no secret, and anybody who is signed in can ask for it.
             return Ok(Response::Chain(List(tx.chain(whose)?)));
         }
+        if let Request::AppendStatement(s) = r {
+            // Its account signed it, and that is enough: a device that is not in yet makes room for itself like this, and
+            // anybody can tell a server that lost it.
+            return self.append(tx, &s, notices);
+        }
         let account = tx.account_of(device)?.ok_or(Refusal::NotAllowed)?;
         let me = Member { account, device };
         Ok(match r {
-            Request::Register(_) | Request::GetChain(_) => Response::Done,
+            Request::Register(_) | Request::GetChain(_) | Request::AppendStatement(_) => Response::Done,
             Request::AddKeyPackages(k) => self.add_key_packages(tx, me, &k, now_ms)?,
             Request::ClaimKeyPackages(whose) => {
                 let mut out = Vec::new();
@@ -146,20 +151,21 @@ impl Service {
                 Response::Common(tx.common(p.group, &read)?)
             }
             Request::FetchWelcomes(after) => Response::Welcomes(List(tx.welcomes(device, after, 16)?)),
-            Request::AppendStatement(s) => {
-                let account = s.account();
-                tx.lock_chain(account)?;
-                let chain = tx.chain(account)?;
-                if !chain.iter().any(|k| k.statement == s.statement) {
-                    Devices::from_chain(account, &chain).map_err(malformed)?.then(account, &s).map_err(malformed)?;
-                    if s.statement.admit && tx.account_of(s.statement.device)?.is_some() {
-                        return Err(Refusal::NotAllowed.into());
-                    }
-                    self.said(tx, &s, notices)?;
-                }
-                Response::Done
-            }
         })
+    }
+
+    fn append(&self, tx: &mut dyn Tx, s: &SignedStatement, notices: &mut Vec<Notice>) -> Done<Response> {
+        let account = s.account();
+        tx.lock_chain(account)?;
+        let chain = tx.chain(account)?;
+        if !chain.iter().any(|k| k.statement == s.statement) {
+            Devices::from_chain(account, &chain).map_err(malformed)?.then(account, s).map_err(malformed)?;
+            if s.statement.admit && tx.account_of(s.statement.device)?.is_some() {
+                return Err(Refusal::NotAllowed.into());
+            }
+            self.said(tx, s, notices)?;
+        }
+        Ok(Response::Done)
     }
 
     /// Keeps a statement that was checked. If it takes a device out, whoever shares a group with it has to know.

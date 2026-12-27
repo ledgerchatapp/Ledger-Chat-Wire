@@ -43,6 +43,10 @@ pub struct App {
     idle: bool,
     /// For a device that is not in: whether it asked, on this connection, what its account has signed.
     chain_asked: bool,
+    /// The person wants this device in, so the text to sign is shown. Until then it can only make room.
+    wants_in: bool,
+    /// What a device that is not in has to tell the server: that others are out.
+    errands: VecDeque<Request>,
 }
 
 fn text(e: impl std::fmt::Display) -> Fail {
@@ -75,6 +79,8 @@ impl App {
             out_of_account: false,
             idle: false,
             chain_asked: false,
+            wants_in: false,
+            errands: VecDeque::new(),
         })
     }
     pub fn account(&self) -> AccountId {
@@ -156,9 +162,19 @@ impl App {
     fn answered(&mut self, asked: &Request, answer: Response, now_ms: u64) -> Result<(), Fail> {
         match &mut self.who {
             Who::New(_, known) => {
-                if let Response::Chain(c) = answer {
-                    *known = Some(c.0);
-                    self.say_what_to_sign(now_ms);
+                match (asked, answer) {
+                    (Request::AppendStatement(_), Response::Refused(Refusal::Busy | Refusal::TooMany)) => {}
+                    // Taken, or refused because somebody signed something else meanwhile: what the server has now says it.
+                    (Request::AppendStatement(_), _) => {
+                        self.errands.pop_front();
+                        self.chain_asked = false;
+                    }
+                    (_, Response::Chain(c)) => {
+                        *known = Some(c.0);
+                        self.say_what_to_sign(now_ms);
+                    }
+                    // Not now: it is asked again.
+                    _ => self.chain_asked = false,
                 }
                 Ok(())
             }
@@ -181,6 +197,7 @@ impl App {
         if self.is_on() && self.asked.is_none() {
             let me = self.account();
             let next = match &mut self.who {
+                Who::New(..) if !self.errands.is_empty() => self.errands.front().cloned(),
                 Who::New(..) if !self.chain_asked => {
                     self.chain_asked = true;
                     Some(Request::GetChain(me))
@@ -222,8 +239,9 @@ impl App {
     }
     pub(crate) fn say_what_to_sign(&mut self, now_ms: u64) {
         let note = match self.to_sign(now_ms) {
-            Ok(Some(text)) => json!({ "kind": "sign", "text": text, "at": now_ms }),
             Ok(None) => return,
+            Ok(Some(_)) if !self.wants_in => json!({ "kind": "room" }),
+            Ok(Some(text)) => json!({ "kind": "sign", "text": text, "at": now_ms }),
             // Ten devices already. One has to go before this one comes in.
             Err(why) => json!({ "kind": "full", "why": why, "devices": self.devices() }),
         };

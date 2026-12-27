@@ -720,7 +720,7 @@ impl World {
         }
         // If a change of the group was lost with the server, whoever had read it comes in again, and what others wrote
         // meanwhile with the older keys is closed to them. They are told.
-        let restored = self.counts.restored > 0;
+
         let told = e.troubles().unwrap().iter().any(|t| t.group == g && t.what.starts_with("the server went back"));
         let readable = if told { from.max(chat.since) } else { from };
         let mine = e.messages(g, None, 1_000_000).unwrap();

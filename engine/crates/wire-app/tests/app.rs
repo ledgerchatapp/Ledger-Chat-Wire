@@ -31,7 +31,9 @@ fn account(n: u8) -> AccountKey {
 fn phone(person: u8, seed: u64) -> Phone {
     let key = account(person);
     let db = Connection::open_in_memory().unwrap();
-    Phone { app: App::open(db, address_of(key.verifying_key()), randomness(seed)).unwrap(), key, news: Vec::new() }
+    let mut app = App::open(db, address_of(key.verifying_key()), randomness(seed)).unwrap();
+    app.call("signIn", &json!({}), NOW).unwrap();
+    Phone { app, key, news: Vec::new() }
 }
 fn personal_sign(key: &AccountKey, text: &str) -> [u8; 65] {
     let (sig, id) = key.sign_prehash_recoverable(&personal_hash(text));
@@ -224,4 +226,31 @@ fn what_a_device_signs_for_the_app() {
     let check = |t: &str| json!({ "key": key, "text": t, "signature": signature });
     assert_eq!(ana.ask("verify", check("a payment address")), true);
     assert_eq!(ana.ask("verify", check("another")), false);
+}
+
+/// Ten devices, and an eleventh: the person takes two of the old ones out from the new one, and then comes in.
+#[test]
+fn a_full_account_makes_room_from_the_new_device() {
+    let mut s = Server::default();
+    let mut all: Vec<Phone> = (0..10).map(|n| phone(1, 100 + n)).collect();
+    for p in &mut all {
+        run(&mut s, &mut [p], NOW);
+    }
+    let mut new = phone(1, 200);
+    run(&mut s, &mut [&mut new], NOW);
+    let full = new.news.iter().find(|n| n["kind"] == "full").unwrap().clone();
+    assert_eq!(full["devices"].as_array().unwrap().len(), 10);
+    assert!(!new.news.iter().any(|n| n["kind"] == "sign"));
+    for old in &all[..2] {
+        let device = hex(&old.app.device().unwrap().0);
+        let paper = new.ask("goodbyeText", json!({ "device": device }));
+        let signature = hex(&personal_sign(&new.key, paper["text"].as_str().unwrap()));
+        new.ask("goodbye", json!({ "device": device, "at": paper["at"], "signature": signature }));
+        run(&mut s, &mut [&mut new], NOW);
+    }
+    assert_eq!(new.ask("me", json!({}))["in"], true);
+    assert_eq!(new.ask("me", json!({}))["devices"].as_array().unwrap().len(), 9);
+    let gone = &mut all[0];
+    run(&mut s, &mut [gone], NOW);
+    assert_eq!(gone.news.iter().filter(|n| n["kind"] == "out").count(), 1);
 }
