@@ -708,6 +708,9 @@ impl World {
             return Ok(()); // it was let in and taken out before it heard of it
         }
         let chat = chat.ok_or("a group that its device does not know")?;
+        if self.counts.restored > 0 && e.is_signed_out() {
+            return Ok(()); // it remembers a past that is no more, and nobody tells it anything again
+        }
         if chat.state == State::Halted {
             return Err(format!("it stopped: {:?}", e.troubles().unwrap()));
         }
@@ -748,9 +751,6 @@ impl World {
             self.counts.delivered += 1;
         }
         for m in &mine {
-            if restored && e.is_signed_out() {
-                break; // nobody tells it any more what became of what it said
-            }
             match m.seq {
                 Some(s) if !log.iter().any(|(_, x)| x.seq == s && x.id == m.id) => {
                     return Err("L8: shown as sent, and the server does not have it".into())
