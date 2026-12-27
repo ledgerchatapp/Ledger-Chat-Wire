@@ -1,5 +1,5 @@
 // engine/spike/run.mjs: phase F0 of docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md. Does the engine run in this browser, and at what cost?
-//   node engine/spike/run.mjs build                        both providers for the browser (wasm32 target and wasm-bindgen 0.2.128)
+//   node engine/spike/run.mjs build                        both providers for the browser (wasm32 target and wasm-bindgen 0.2.131)
 //   BROWSER=webkit node engine/spike/run.mjs               runs them; it fails if a check fails or a limit of F0 is passed
 //   SLOW=6 node engine/spike/run.mjs                       Chrome only: a processor six times slower, like a modest phone
 // Needs playwright (npm install --no-save playwright). It serves the page with the script policy the app has in /chat.
@@ -18,8 +18,8 @@ const LIMIT = { brotliMB: 4, startMs: 3000 };
 
 if (process.argv[2] === 'build') {
   for (const p of PROVIDERS) {
-    execFileSync('cargo', ['build', '--release', '--locked', '--target', 'wasm32-unknown-unknown', '-p', 'wire-spike-wasm', '--no-default-features', '--features', p], { cwd: engine, stdio: 'inherit' });
-    execFileSync('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', path.join(here, `pkg-${p}`), path.join(engine, 'target/wasm32-unknown-unknown/release/wire_spike_wasm.wasm')], { stdio: 'inherit' });
+    execFileSync('cargo', ['build', '--profile', 'spike', '--locked', '--target', 'wasm32-unknown-unknown', '-p', 'wire-spike-wasm', '--no-default-features', '--features', p], { cwd: engine, stdio: 'inherit' });
+    execFileSync('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', path.join(here, `pkg-${p}`), path.join(engine, 'target/wasm32-unknown-unknown/spike/wire_spike_wasm.wasm')], { stdio: 'inherit' });
   }
   process.exit(0);
 }

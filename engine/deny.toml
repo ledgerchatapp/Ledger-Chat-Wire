@@ -18,6 +18,9 @@ exceptions = [
   { crate = "hpke-rs-crypto", allow = ["MPL-2.0"] },
   { crate = "hpke-rs-rust-crypto", allow = ["MPL-2.0"] },
   { crate = "hpke-rs-libcrux", allow = ["MPL-2.0"] },
+  # SQLite with encryption (public domain and CC0), and a hash that asks for nothing in what is shipped compiled.
+  { crate = "sqlite3mc-src", allow = ["CC0-1.0", "Unlicense"] },
+  { crate = "foldhash", allow = ["Zlib"] },
 ]
 
 [bans]

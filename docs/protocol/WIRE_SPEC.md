@@ -1,0 +1,149 @@
+# The message protocol of Ledger Chat
+
+Working name: Ledger Wire. Version 1, draft of 27 December 2026. **Nobody uses it yet.** Internal design: no cryptographer from outside has reviewed it, and it has no external audit.
+
+The code is in `engine/`. Where this text and the code differ, one of them is wrong: say so and fix it.
+
+## 1. What it is, and what it is not
+
+A way for the devices of two or more people to write to each other so that the server that carries the messages cannot read them, and so that every message arrives, once and in order.
+
+- The group encryption is MLS (RFC 9420), through OpenMLS 0.10.0, unchanged. No cryptographic primitive here is ours.
+- Everything around it is ours: who is who, who may do what, how messages are put in order, kept, sent again and recovered.
+- It is not decentralized. One operator runs the server. It hides what is said; it does not hide who talks to whom (§8).
+
+**Suite.** `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` (0x0011 in `draft-ietf-mls-pq-ciphersuites-08`): X25519 with ML-KEM-768, AES-256-GCM, SHA-384, Ed25519. No group has any other. What is recorded today stays closed unless both X25519 and ML-KEM fall. Signatures are not post-quantum: somebody with a quantum computer, at that moment, could impersonate. The draft is not an RFC yet and its numbers can change; nobody else speaks to our server, so a change costs us a new version (§10) and not our interoperability.
+
+## 2. Bytes
+
+One encoding for everything of ours (`wire-types/src/codec.rs`): big-endian integers; lists and byte strings with a 32-bit length first; optional values and variants with one byte that says which. Every length has a limit, checked against it and against what is left before memory is reserved. Bytes left over at the end are an error, so there is one single way to write each thing.
+
+MLS messages are read only with the readers of OpenMLS that work on a slice. The ones that work on a stream reserve what a length announces, up to 2^30 bytes, before reading it (read in `tls_codec` 0.4.2): in a browser that ends the engine.
+
+## 3. Who is who
+
+**Account.** `sha256(address in lower case, with 0x, followed by "1")`. It is the identifier that people already have in Ledger Chat, so the G7 proofs and `lib/same-person` still hold.
+
+**Device.** Its Ed25519 public key, made on the device. It is also the key that signs in its groups.
+
+**Statement.** The account's key signs, with `personal_sign`, a text that a person can read:
+
+```text
+Ledger Chat
+
+Let this device read and send my messages.
+
+Account: 0x…
+Device: …
+Number: 1
+Date: 2026-12-27 07:53 UTC (1798358000)
+Previous: 0000…
+Network: org.ledgerchat.wire/1
+```
+
+Taking a device out is the same with other words. Each statement carries the hash of the one before: the **chain** of the account. Rules: numbers without gaps, ten active devices at most, and a device that left does not come back with the same key. Signatures with a high `s` are refused, so nobody can make a second valid signature from a good one.
+
+A contract wallet (ERC-1271) cannot be checked without a network, and is **not accepted** in this version.
+
+**In a group,** the credential of each device is the statement that let it in. OpenMLS checks that the leaf holds its key; `wire-policy` checks that the account vouches for that key, on every device, every time somebody comes in.
+
+## 4. Groups
+
+| Kind | Name | Who can be in |
+|---|---|---|
+| Private | `sha256("wire/dm/v1", lower account, higher account)` | The devices of the two |
+| Own devices | `sha256("wire/own/v1", account)` | The devices of one |
+| Channel | `sha256("wire/channel/v1", owner, 32 random bytes)` | Whoever the rules let in |
+
+The name of a private chat depends only on the two people, so there cannot be two. Whoever opens it second finds it there and comes into it.
+
+**Rules.** They live inside the group's own state (extension 0xF0A1): owners, admins, people put out, a **generation** number, whether members invite, and whether only admins write. Changing them takes a commit that everybody checks. The state of a group holds this extension, the requirement to understand it, and nothing else. 250 devices at most.
+
+| To… | who may |
+|---|---|
+| let in a new device of somebody who is in | anybody, and that device by itself |
+| let in somebody new | the owner and the admins; members too if the rules say so |
+| put somebody out | the owner and the admins; an admin only by the owner; the owner by nobody |
+| change the rules | the owner and the admins; the list of admins, only the owner |
+
+Putting somebody out takes out all of their devices, writes their name among those who do not come back and raises the generation, all in the same commit. Anything less is refused.
+
+**Evidence.** Every commit carries, in its open and signed part, its name and what allows it: a ticket, the signed notice of somebody who leaves, or the statement with which an account took a device out. So the server and every member decide on the same facts.
+
+**Coming in with nobody there.** A device makes an external commit (RFC 9420 §12.4.3.2). It is accepted only for a device of an account that is already in, or with a ticket: an invitation signed by somebody who may invite, for this group and this generation, that is not over. An invitation can be for one person or for a link; the private key of a link travels after the `#` and the server never sees it. The ticket signs the device that uses it, so copying it from somebody else's commit is no use.
+
+**If the server let in somebody that the rules refuse,** each device that reads that commit stops in that group and says so. It does not follow it.
+
+## 5. The life of a message
+
+1. In one transaction: the counter of the device goes up, the text is kept, and it is on the screen as waiting.
+2. When it is its turn, it is sealed **once**, and the envelope is kept in the same transaction that moves the key forward. What is sent again is those same bytes, with the same 16-byte name.
+3. The server gives it its number in the group and answers only after it is in the database.
+4. If the answer is lost, the device asks again and gets the same number.
+5. If somebody came or went since it was sealed, the server refuses it for good (`EpochTooOld`). The device reads the log up to that change and seals it again for whoever is there now. It is certain by then that the first one was not taken: if it had been, it would be in the log before the change.
+
+Inside the envelope: the same name, the number of the message among those of its device in that group, the hour of the writer, the kind and the body, padded with zeros to 256 B, 1, 4, 16 or 64 KB.
+
+**Reading.** Each entry of the log is opened, kept and counted in one transaction. A name inside that is not the one outside, a number that skips, or an envelope that does not open are kept as troubles, without text, and do not stop what comes behind. A device that reads something of its own that it does not remember has an old copy of its database: going on would use keys twice, so it comes back in as new.
+
+## 6. Order
+
+The server gives each group one order without gaps, holding its row while it writes. It takes a commit only if it starts from the current epoch, so a group cannot split. It rebuilds the group from the public tree it hands to newcomers, applies the commit, checks the rules, and checks that the way in that the author leaves for the next one describes exactly the resulting group.
+
+**News and answers.** An answer can be older than a piece of news that arrived while it was on its way. Every question remembers whether there was news meanwhile, and if there was it is asked again.
+
+**A welcome that waits.** If somebody already let a device in and it has not read its welcome, its own external commit is refused (`WelcomeWaiting`): coming in later would skip what was said since.
+
+**A device taken out of its account** stops being served at once. Whoever is connected takes it out of each group, with the statement as evidence. A commit that it made before is still good: only what the group's own log says counts, and not what a device heard by another way.
+
+## 7. The connection
+
+A WebSocket. The server says its name and 32 random bytes. The device answers with two things: the token that the web app signs for a signed-in person (ES256, ten minutes, audience `wire`, claim `acc` with the account), and its own signature over the greeting. With one of the two there is no way in. The public keys of the tokens are written in the server's configuration: it downloads nothing, and if the web app is down messages go on.
+
+Requests are numbered and answered in order. Between them the server can say, unasked, that a group moved, that there is a welcome, or that an account changed. It never says more than where to look.
+
+To whoever is not in it, a private chat **does not exist**: its name can be worked out from two addresses, and any other answer would tell who talks to whom.
+
+## 8. What the server knows
+
+- Which devices and accounts share a group, and since when.
+- When each device writes, and which of the five sizes.
+- The network address of whoever is connected.
+- The rules of each channel. Not its name: that travels sealed.
+
+It does not know what is written. It cannot add a device, because it cannot sign for an account. It can refuse to serve, delay, or leave somebody out. If it leaves out one message, the reader sees that a number is missing when the next one of the same device arrives; if it leaves out everything after a point, nobody can tell it from silence.
+
+**Together with a stolen device** the server can do more: hide the statement that takes it out, and let it go on. **Together with a member** that writes a wrong commit on purpose, it is not needed: a member can leave others unable to follow a change, because the encrypted part of a commit cannot be checked by anybody but its reader. Those devices come back in by themselves, and what was written in between is lost to them.
+
+The way in that a commit leaves for the next one has a key that only members can check. A member can leave a bad one: whoever comes in then breaks the group for the others, who come back in by themselves. The author of that commit is known.
+
+## 9. The laws
+
+`wire-sim` runs the real engine and the real service with a network, a disk and clocks that fail, and checks these after each run:
+
+1. Whatever the server took arrives at every device that was in the group, if it connects before it expires.
+2. Nothing arrives twice.
+3. Everybody sees the same order.
+4. Two devices in the same epoch share its secret.
+5. There is one commit for each epoch, and no gaps in the log.
+6. Who leaves reads nothing after; who comes reads nothing before.
+7. A message is sealed once in each epoch.
+8. What is shown as sent is on the server.
+9. What was written is somewhere that the person can see: sent, waiting or refused.
+10. Two people have one private chat.
+11. Nobody is in a group without being allowed.
+12. All of that holds if the program dies at any point of any write, or the disk fails there and the program goes on.
+
+`engine/mutants.py` removes the protections one at a time and checks that some law breaks.
+
+## 10. Versions
+
+The network name in the statements ends with the version. A server or a device that reads something it does not know refuses it; it never passes over it. Moving a group to another suite is done with `ReInit` (RFC 9420 §11.2), which OpenMLS has since 0.10. **Not built yet:** it has to be tried before anybody moves here.
+
+## 11. Decided and not built
+
+- **Typing, presence and call signals.** They must not use the message keys. A device keeps the keys of the last 64 messages it skipped: one of these, arriving live before a long backlog is read, would throw away the keys of the messages in the middle. They will use a key exported from the epoch (RFC 9420 §8.5), a random nonce and the signature of the device, and the server will pass them on without writing them down.
+- **The encrypted database in the browser**, and one engine for all the tabs.
+- **History of the old engine**, read by our own reader.
+- **The log of accounts**, open to everybody, so that a server that shows one chain to some and another to others is caught (`docs/security/NAME_TRANSPARENCY.md`).
+- **Proof of a reported message**, for moderation.
