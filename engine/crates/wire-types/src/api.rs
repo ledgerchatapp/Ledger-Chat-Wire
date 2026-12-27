@@ -7,7 +7,9 @@ pub const MAX_COMMIT: usize = 1 << 20;
 pub const MAX_WELCOME: usize = 1 << 20;
 pub const MAX_TREE: usize = 2 << 20;
 /// A sealed message. Files travel apart.
-pub const MAX_MESSAGE: usize = 80 * 1024;
+pub const MAX_MESSAGE: usize = 516 * 1024;
+/// The entries of one answer stop here: a phone with a bad connection gets them in pieces, and what it has got is kept.
+pub const MAX_ANSWER: usize = 4 << 20;
 pub const MAX_KEY_PACKAGE: usize = 8 * 1024;
 pub const MAX_ENTRIES: usize = 256;
 pub const MAX_BATCH: usize = 32;

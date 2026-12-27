@@ -75,7 +75,7 @@ Done on 27 December 2026 against PostgreSQL 16 on a computer, not on fly.io: 13,
 Always the newest there is: up to the last instant, if the database can do it. The devices notice by themselves that the server went back and send again what is missing (`docs/protocol/WIRE_SPEC.md`, section 6). What nobody has any more is lost.
 
 1. Stop the machines: `fly scale count 0 -a ledgerchat-wire`. Nobody writes while the database is put back.
-2. Put the copy back in a new database, and check it: `psql "$NEW" -c 'SELECT count(*), max(accepted_at) FROM entry'`.
+2. Put the copy back in a new database, run `psql "$NEW" -f infra/wire/after-restore.sql`, and check it: `psql "$NEW" -c 'SELECT count(*), max(accepted_at) FROM entry'`.
 3. Point `WIRE_DATABASE_URL` to it, and `fly scale count 2`.
 4. In the next minutes there will be more changes of groups than usual: each device that had lost one comes in again.
 

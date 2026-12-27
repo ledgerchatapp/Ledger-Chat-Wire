@@ -144,13 +144,17 @@ impl Store {
     }
     fn put_back(&mut self, copy: &MemDb) {
         match self {
-            Self::Mem(db) => **db = copy.clone(),
+            Self::Mem(db) => {
+                **db = copy.clone();
+                db.after_restore();
+            }
             #[cfg(feature = "postgres")]
             Self::Pg(c) => {
                 for t in TABLES {
                     let q = format!("DELETE FROM {t}; INSERT INTO {t} OVERRIDING SYSTEM VALUE SELECT * FROM copy_{t}");
                     c.batch_execute(&q).unwrap();
                 }
+                c.batch_execute(include_str!("../../../../infra/wire/after-restore.sql")).unwrap();
             }
         }
     }
@@ -713,13 +717,8 @@ impl World {
         }
         // If a change of the group was lost with the server, whoever had read it comes in again, and what others wrote
         // meanwhile with the older keys is closed to them. They are told.
-        // The same if the copy had key packages that were already used, and somebody added it with one of them.
         let restored = self.counts.restored > 0;
-        let told = e.troubles().unwrap().iter().any(|t| {
-            let why =
-                ["the server went back", "a welcome that could not be opened"].iter().any(|w| t.what.starts_with(w));
-            restored && t.group == g && why
-        });
+        let told = e.troubles().unwrap().iter().any(|t| t.group == g && t.what.starts_with("the server went back"));
         let readable = if told { from.max(chat.since) } else { from };
         let mine = e.messages(g, None, 1_000_000).unwrap();
         let seen: Vec<u64> = mine.iter().filter_map(|m| m.seq).collect();
@@ -835,9 +834,7 @@ impl World {
                 w == "this device was not let in"
                     || w == "a change that could not be made"
                     || w == "a group that is not there"
-                    || self.counts.restored > 0
-                        && (w == "the server went back to an older copy of itself"
-                            || w == "a welcome that could not be opened")
+                    || self.counts.restored > 0 && w == "the server went back to an older copy of itself"
             };
             if let Some(t) = bad.iter().find(|t| !expected(&t.what)) {
                 return Err(format!("trouble without a cause: {t:?}"));

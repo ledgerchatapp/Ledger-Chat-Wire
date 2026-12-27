@@ -10,7 +10,7 @@ use openmls_traits::{
     OpenMlsProvider,
 };
 use rusqlite::Connection;
-use wire_core::{Engine, Setup, State};
+use wire_core::{Engine, Query, Setup, State};
 use wire_server::{mem::MemDb, Service};
 use wire_sim::{randomness, sign};
 use wire_types::{GroupId, *};
@@ -36,6 +36,10 @@ struct Server {
 }
 type Cheat<'a> = &'a mut dyn FnMut(&Request, Response) -> Response;
 impl Server {
+    fn put_back(&mut self, copy: &MemDb) {
+        self.db = copy.clone();
+        self.db.after_restore();
+    }
     fn ask(&mut self, by: DeviceId, r: Request) -> Response {
         self.service.handle(&mut self.db, by, r, NOW).unwrap().0
     }
@@ -513,7 +517,7 @@ fn without_a_statement_there_is_no_service() {
 // ---- V-15: the server is put back from a copy made some time ago --------------------------------------------------
 
 fn again(s: &mut Server, copy: &MemDb, all: &mut [&mut Engine]) {
-    s.db = copy.clone();
+    s.put_back(copy);
     for e in all.iter_mut() {
         e.connected();
     }
@@ -561,7 +565,7 @@ fn whoever_was_put_out_does_not_come_back_with_the_copy() {
     b.send(g, 1, b"now that they are gone", NOW).unwrap();
     s.honest(&mut [&mut b, &mut a, &mut c]);
     assert_eq!(state(&c, g), State::Out);
-    s.db = copy.clone();
+    s.put_back(&copy);
     b.connected();
     s.honest(&mut [&mut b]);
     let said = |s: &Server| s.db.log_of(g).iter().filter(|e| !e.1.is_commit).count();
@@ -625,11 +629,122 @@ fn a_device_taken_out_does_not_come_back_with_the_copy() {
     a.say(&chain).unwrap();
     s.honest(&mut [&mut a, &mut b]);
     // The account's own device does not come back at once: its contact is enough.
-    s.db = copy;
+    s.put_back(&copy);
     b.connected();
     s.honest(&mut [&mut b]);
     assert!(b.members(g).unwrap().iter().all(|m| m.device != stolen.me().device));
     stolen.connected();
     s.honest(&mut [&mut stolen]);
     assert!(stolen.is_signed_out());
+}
+
+/// A device tells the server up to which welcome it has read. If a server put back from a copy gave those numbers again,
+/// the next welcome would be thrown away unread, and with it what was said since.
+#[test]
+fn a_welcome_after_the_copy_is_not_taken_for_one_already_read() {
+    let mut s = Server::default();
+    let (mut a, mut b) = (engine(1), engine(2));
+    s.honest(&mut [&mut a, &mut b]);
+    let copy = s.db.clone();
+    let let_in = |s: &mut Server, a: &mut Engine, now: u64| {
+        let g = a.open_channel().unwrap();
+        a.add(g, engine(2).me().account).unwrap();
+        a.connected();
+        // An hour later the server's clock has moved on, as clocks do.
+        while let Some(r) = a.next_request(now).unwrap() {
+            let answer = s.service.handle(&mut s.db, a.me().device, r.clone(), now).unwrap().0;
+            a.handle(&r, answer, now).unwrap();
+        }
+        a.send(g, 1, b"before you came to look", now).unwrap();
+        s.honest(&mut [a]);
+        g
+    };
+    let_in(&mut s, &mut a, NOW);
+    s.honest(&mut [&mut b]);
+    s.put_back(&copy);
+    let g = let_in(&mut s, &mut a, NOW + 3_600_000);
+    s.honest(&mut [&mut b]);
+    assert_eq!(texts(&b, g), ["before you came to look"]);
+}
+
+/// How a group is called: sealed, signed by an admin, and told again to whoever comes in.
+#[test]
+fn the_name_of_a_group_is_for_its_people_and_from_its_admins() {
+    let mut s = Server::default();
+    let (mut a, mut b, mut c, g) = three(&mut s);
+    a.set_profile(g, ["The heron club", "Birds", ""], NOW).unwrap();
+    assert!(b.set_profile(g, ["Mine now", "", ""], NOW).is_err());
+    s.honest(&mut [&mut a, &mut b, &mut c]);
+    let name = |e: &Engine| e.profile(g).unwrap().map(|p| String::from_utf8(p.name.0).unwrap());
+    assert_eq!(name(&c).unwrap(), "The heron club");
+    // A client of its own sends a name signed by nobody who may.
+    let mut p = b.profile(g).unwrap().unwrap();
+    (p.name, p.stamp) = (Blob(b"Mine now".to_vec()), p.stamp + 1);
+    b.send(g, 0xFFFD, &p.to_bytes(), NOW).unwrap();
+    s.honest(&mut [&mut b, &mut a, &mut c]);
+    assert_eq!(name(&a).unwrap(), "The heron club");
+    // Somebody new, let in by the owner, and nobody sees any of this as a message.
+    let mut d = engine(4);
+    s.honest(&mut [&mut d]);
+    a.add(g, d.me().account).unwrap();
+    s.honest(&mut [&mut a, &mut d]);
+    assert_eq!(name(&d).unwrap(), "The heron club");
+    assert_eq!(texts(&a, g).len(), 3);
+    let server: Vec<u8> = s.db.log_of(g).into_iter().flat_map(|e| e.1.bytes.0).collect();
+    assert!(!server.windows(9).any(|w| w == b"The heron"));
+}
+
+/// The settings of a person reach their devices, also one that comes later, and nobody else.
+#[test]
+fn settings_follow_the_person() {
+    let mut s = Server::default();
+    let mut a = engine(1);
+    s.honest(&mut [&mut a]);
+    a.set(&[("consent/x", b"allowed"), ("theme", b"dark")], NOW).unwrap();
+    s.honest(&mut [&mut a]);
+    let setup = Setup::open(Connection::open_in_memory().unwrap(), randomness(9)).unwrap();
+    let st = setup.statement(address_of(account(1).verifying_key()), a.chain(), NOW).unwrap();
+    let mut second = setup.admit(&[a.chain(), &[sign(&account(1), st)]].concat()).unwrap();
+    s.honest(&mut [&mut second]);
+    // It came in by itself, so nobody in particular has to tell it, and whoever does waits a little.
+    for late in [NOW + 1_000, NOW + 60_000] {
+        a.connected();
+        while let Some(r) = a.next_request(late).unwrap() {
+            let answer = s.ask(a.me().device, r.clone());
+            a.handle(&r, answer, late).unwrap();
+        }
+    }
+    assert!(a.wake_at().unwrap().is_none_or(|at| at > NOW + 60_000));
+    s.honest(&mut [&mut second]);
+    assert_eq!(second.setting("consent/x").unwrap().unwrap(), b"allowed");
+    second.set(&[("theme", b"")], NOW).unwrap();
+    s.honest(&mut [&mut second, &mut a]);
+    assert_eq!(a.setting("theme").unwrap(), None);
+    assert_eq!(a.settings("con").unwrap().len(), 1);
+}
+
+/// What is asked by the hour is what the app asks: the last ones, the ones since an hour, and the ones that wait.
+#[test]
+fn messages_are_found_by_their_hour() {
+    let mut s = Server::default();
+    let (mut a, mut b, g) = two(&mut s);
+    for n in 0..5u64 {
+        a.send(g, 1, format!("m{n}").as_bytes(), NOW).unwrap();
+        a.connected();
+        while let Some(r) = a.next_request(NOW).unwrap() {
+            let answer = s.service.handle(&mut s.db, a.me().device, r.clone(), NOW + n * 1_000).unwrap().0;
+            a.handle(&r, answer, NOW).unwrap();
+        }
+    }
+    s.honest(&mut [&mut a, &mut b]);
+    b.send(g, 1, b"waiting", NOW + 9_000).unwrap();
+    let ask = |after: Option<u64>, before: Option<u64>, newest_first: bool, limit: usize| -> Vec<String> {
+        let all = b.find(g, Query { after, before, newest_first, limit }).unwrap();
+        all.into_iter().map(|m| String::from_utf8(m.body).unwrap()).collect()
+    };
+    assert_eq!(ask(None, None, true, 3), ["waiting", "m4", "m3"]);
+    assert_eq!(ask(None, None, false, 3), ["hello", "hi", "m0"]);
+    assert_eq!(ask(Some(NOW + 2_000), None, false, 9), ["m3", "m4", "waiting"]);
+    assert_eq!(ask(Some(NOW), Some(NOW + 3_000), false, 9), ["m1", "m2"]);
+    assert_eq!(ask(Some(NOW + 99_000), None, false, 9), [""; 0]);
 }

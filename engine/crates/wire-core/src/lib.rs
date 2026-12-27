@@ -7,11 +7,13 @@
 mod content;
 mod db;
 mod engine;
+mod extra;
 mod group;
 
 pub use content::{Content, KIND_LEAVE, MAX_BODY};
 pub use db::State;
-pub use engine::{Chat, Engine, Message, Setup, Trouble};
+pub use engine::{Chat, Engine, Message, News, Query, Setup, Trouble};
+pub use extra::{Profile, KIND_HIDDEN};
 
 /// Why a step could not be done. Nothing of it was kept.
 #[derive(Debug)]

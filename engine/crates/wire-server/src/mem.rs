@@ -27,6 +27,10 @@ impl MemDb {
     pub fn log_of(&self, group: GroupId) -> Vec<(DeviceId, Entry)> {
         self.log.range((group, 0)..=(group, u64::MAX)).map(|(_, v)| v.clone()).collect()
     }
+    /// What the operator does with a database put back from a copy: infra/wire/after-restore.sql.
+    pub fn after_restore(&mut self) {
+        self.key_packages.values_mut().for_each(|k| k.0.clear());
+    }
     pub fn group_ids(&self) -> Vec<GroupId> {
         self.groups.keys().copied().collect()
     }
@@ -84,7 +88,7 @@ impl Tx for MemDb {
     }
     fn count_entries(&mut self, row: &GroupRow) -> Stored<()> {
         if let Some(g) = self.groups.get_mut(&row.id) {
-            (g.last_seq, g.last) = (row.last_seq, row.last);
+            (g.last_seq, g.last, g.last_at) = (row.last_seq, row.last, row.last_at);
         }
         Ok(())
     }

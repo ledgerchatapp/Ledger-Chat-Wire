@@ -128,7 +128,8 @@ fn group_row(group: GroupId, r: &Row) -> Stored<GroupRow> {
     let (by_name, opened) = (r.try_get(3)?, r.try_get::<_, &[u8]>(4)?.try_into().map_err(odd)?);
     let (group_info, tree) = (r.try_get(5)?, r.try_get(6)?);
     let last = r.try_get::<_, &[u8]>(7)?.try_into().map_err(odd)?;
-    Ok(GroupRow { id: group, epoch, roster_epoch, last_seq, last, by_name, opened, group_info, tree })
+    let last_at = u(r, 8)?;
+    Ok(GroupRow { id: group, epoch, roster_epoch, last_seq, last, last_at, by_name, opened, group_info, tree })
 }
 
 impl Tx for PgTx<'_> {
@@ -181,31 +182,31 @@ impl Tx for PgTx<'_> {
         Ok(r.map(|r| r.try_get(0)).transpose()?)
     }
     fn lock_group(&mut self, group: GroupId) -> Stored<Option<GroupRow>> {
-        let q = "SELECT epoch, roster_epoch, last_seq, by_name, opened, group_info, tree, last FROM grp WHERE id = $1 FOR UPDATE";
+        let q = "SELECT epoch, roster_epoch, last_seq, by_name, opened, group_info, tree, last, last_at FROM grp WHERE id = $1 FOR UPDATE";
         self.0.query_opt(q, &[&&group.0[..]])?.map(|r| group_row(group, &r)).transpose()
     }
     fn lock_head(&mut self, group: GroupId) -> Stored<Option<GroupRow>> {
-        let q = "SELECT epoch, roster_epoch, last_seq, by_name, opened, ''::bytea, ''::bytea, last FROM grp WHERE id = $1 FOR UPDATE";
+        let q = "SELECT epoch, roster_epoch, last_seq, by_name, opened, ''::bytea, ''::bytea, last, last_at FROM grp WHERE id = $1 FOR UPDATE";
         self.0.query_opt(q, &[&&group.0[..]])?.map(|r| group_row(group, &r)).transpose()
     }
     fn insert_group(&mut self, g: &GroupRow) -> Stored<bool> {
-        let q = "INSERT INTO grp VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING";
+        let q = "INSERT INTO grp VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING";
         let v = [n(g.epoch), n(g.roster_epoch), n(g.last_seq)];
         let id = &g.id.0[..];
         let (opened, last) = (&g.opened[..], &g.last[..]);
-        let row: [&(dyn postgres::types::ToSql + Sync); 9] =
-            [&id, &v[0], &v[1], &v[2], &g.by_name, &opened, &g.group_info, &g.tree, &last];
+        let row: [&(dyn postgres::types::ToSql + Sync); 10] =
+            [&id, &v[0], &v[1], &v[2], &g.by_name, &opened, &g.group_info, &g.tree, &last, &n(g.last_at)];
         Ok(self.0.execute(q, &row)? == 1)
     }
     fn update_group(&mut self, g: &GroupRow) -> Stored<()> {
         let v = [n(g.epoch), n(g.roster_epoch), n(g.last_seq)];
-        let q = "UPDATE grp SET epoch = $2, roster_epoch = $3, last_seq = $4, group_info = $5, tree = $6, last = $7 WHERE id = $1";
-        self.0.execute(q, &[&&g.id.0[..], &v[0], &v[1], &v[2], &g.group_info, &g.tree, &&g.last[..]])?;
+        let q = "UPDATE grp SET epoch = $2, roster_epoch = $3, last_seq = $4, group_info = $5, tree = $6, last = $7, last_at = $8 WHERE id = $1";
+        self.0.execute(q, &[&&g.id.0[..], &v[0], &v[1], &v[2], &g.group_info, &g.tree, &&g.last[..], &n(g.last_at)])?;
         Ok(())
     }
     fn count_entries(&mut self, g: &GroupRow) -> Stored<()> {
-        let q = "UPDATE grp SET last_seq = $2, last = $3 WHERE id = $1";
-        self.0.execute(q, &[&&g.id.0[..], &n(g.last_seq), &&g.last[..]])?;
+        let q = "UPDATE grp SET last_seq = $2, last = $3, last_at = $4 WHERE id = $1";
+        self.0.execute(q, &[&&g.id.0[..], &n(g.last_seq), &&g.last[..], &n(g.last_at)])?;
         Ok(())
     }
     fn append(&mut self, group: GroupId, by: DeviceId, e: &Entry) -> Stored<()> {
@@ -238,12 +239,14 @@ impl Tx for PgTx<'_> {
         last.map(u64::try_from).transpose().map_err(odd)
     }
     fn read(&mut self, group: GroupId, who: DeviceId, after: u64, until: u64, limit: usize) -> Stored<Vec<Entry>> {
-        let q = "SELECT seq, accepted_at, is_commit, id, bytes, device = $5 FROM entry WHERE grp = $1 AND seq > $2 AND seq <= $3 ORDER BY seq LIMIT $4";
-        self.0
-            .query(q, &[&&group.0[..], &n(after), &n(until), &(limit as i64), &&who.0[..]])?
-            .iter()
-            .map(entry)
-            .collect()
+        let q = "SELECT seq, accepted_at, is_commit, id, bytes, yours FROM (
+                   SELECT *, sum(size) OVER (ORDER BY seq) - size AS before FROM (
+                     SELECT seq, accepted_at, is_commit, id, bytes, device = $5 AS yours, length(bytes) AS size
+                     FROM entry WHERE grp = $1 AND seq > $2 AND seq <= $3 ORDER BY seq LIMIT $4) e) t
+                 WHERE before <= $6 ORDER BY seq";
+        let most = MAX_ANSWER as i64;
+        let rows = self.0.query(q, &[&&group.0[..], &n(after), &n(until), &(limit as i64), &&who.0[..], &most])?;
+        rows.iter().map(entry).collect()
     }
     fn seat(&mut self, group: GroupId, device: DeviceId) -> Stored<Option<Seat>> {
         let q = "SELECT device, account, from_seq, until_seq FROM seat WHERE grp = $1 AND device = $2";

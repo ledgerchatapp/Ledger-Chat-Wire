@@ -82,7 +82,7 @@ Putting somebody out takes out all of their devices, writes their name among tho
 4. If the answer is lost, the device asks again and gets the same number. The server goes by group, device **and** name. By the name alone, somebody in the group could silence a message on its way by being first with its name, which the server sees.
 5. If somebody came or went since it was sealed, the server refuses it for good (`EpochTooOld`). The device reads the log up to that change and seals it again for whoever is there now. It is certain by then that the first one was not taken: if it had been, it would be in the log before the change.
 
-Inside the envelope: the same name, the number of the message among those of its device in that group, the hour of the writer, the kind and the body, padded with zeros to 256 B, 1, 4, 16 or 64 KB.
+Inside the envelope: the same name, the number of the message among those of its device in that group, the hour of the writer, the kind and the body, padded with zeros to 256 B, or to 1, 4, 16, 64, 256 or 512 KB.
 
 **Reading.** Each entry of the log is opened, kept and counted in one transaction. A name inside that is not the one outside, a number that skips, or an envelope that does not open are kept as troubles, without text, and do not stop what comes behind. A device that reads something of its own that it does not remember has an old copy of its database: going on would use keys twice, so it comes back in as new.
 
@@ -113,7 +113,7 @@ Then the devices are ahead of the server, and it does not know. They notice, eac
 
 What cannot be saved: what others write, with the keys from before, between the return of the server and that of a device that had lost a change. It is minutes, and the device says so. And if nobody who had read something comes back, it is lost with the server.
 
-Welcomes are numbered with the hour, so a number that a device confirmed is never given again.
+Welcomes are numbered with the hour, so a number that a device confirmed is never given again. The one-use key packages of the copy are thrown away before the server starts (`infra/wire/after-restore.sql`): some were already used.
 
 ## 7. The connection
 
@@ -126,7 +126,7 @@ To whoever is not in it, a private chat **does not exist**: its name can be work
 ## 8. What the server knows
 
 - Which devices and accounts share a group, and since when.
-- When each device writes, and which of the five sizes.
+- When each device writes, and which of the seven sizes.
 - The network address of whoever is connected.
 - The rules of each channel. Not its name: that travels sealed.
 
@@ -167,4 +167,3 @@ The network name in the statements ends with the version. A server or a device t
 - **History of the old engine**, read by our own reader.
 - **The log of accounts**, open to everybody, so that a server that shows one chain to some and another to others is caught (`docs/security/NAME_TRANSPARENCY.md`).
 - **Proof of a reported message**, for moderation.
-- **Key packages after a copy.** A copy of the server can have some that were already used. Whoever is let in with one cannot open its welcome and comes in by itself, without what was said in between. Each device should say which ones it still has.

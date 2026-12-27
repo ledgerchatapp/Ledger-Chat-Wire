@@ -3,7 +3,7 @@
 use wire_types::{wire_struct, Blob, DecodeError, MessageId, Reader, Wire};
 
 /// The text, or whatever the app puts there. Files travel apart, with their key in here.
-pub const MAX_BODY: usize = 60 * 1024;
+pub const MAX_BODY: usize = 500 * 1024;
 /// A message of the engine itself: its writer leaves the group. The app never sees it.
 pub const KIND_LEAVE: u16 = 0xFFFE;
 
@@ -21,7 +21,7 @@ wire_struct! {
 }
 
 /// The sizes that an envelope can have. From outside, only which of them it is can be told.
-const SIZES: [usize; 5] = [256, 1024, 4 * 1024, 16 * 1024, 64 * 1024];
+const SIZES: [usize; 7] = [256, 1024, 4 * 1024, 16 * 1024, 64 * 1024, 256 * 1024, 512 * 1024];
 
 impl Content {
     pub fn padded(&self) -> Vec<u8> {

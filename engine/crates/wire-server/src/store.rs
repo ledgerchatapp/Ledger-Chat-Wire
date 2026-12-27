@@ -17,6 +17,8 @@ pub struct GroupRow {
     pub last_seq: u64,
     /// The name of the last entry.
     pub last: MessageId,
+    /// The hour of the last entry. The next one is never earlier, even if another machine's clock is behind.
+    pub last_at: u64,
     /// A channel: whoever has its name, which cannot be guessed, may ask how to come in.
     pub by_name: bool,
     /// The name of its opening. If the answer got lost it is told again; another group with the same name,
@@ -71,7 +73,8 @@ pub trait Tx {
     /// What this device already sent with this name. By its name alone, somebody else could silence a message by being
     /// first with its name, which the server sees.
     fn find(&mut self, group: GroupId, by: DeviceId, id: MessageId) -> Stored<Option<u64>>;
-    /// What is in the log after a point, as `who` has to see it.
+    /// What is in the log after a point, as `who` has to see it. It stops at the first entry that goes over
+    /// `MAX_ANSWER`, which is the last one it gives.
     /// The name of the entry in a place, if it is still kept. In place 0 is the opening.
     fn named(&mut self, group: GroupId, seq: u64) -> Stored<Option<MessageId>>;
     /// The last of these entries that is here, if there is any.

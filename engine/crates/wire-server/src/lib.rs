@@ -84,10 +84,15 @@ impl Service {
         if let Request::Register(r) = r {
             return self.register(tx, device, &r.chain.0, notices);
         }
+        if let Request::GetChain(whose) = r {
+            // Also for a device that is not in its account yet: it has to know what the account has said to go on from
+            // there. A chain is no secret, and anybody who is signed in can ask for it.
+            return Ok(Response::Chain(List(tx.chain(whose)?)));
+        }
         let account = tx.account_of(device)?.ok_or(Refusal::NotAllowed)?;
         let me = Member { account, device };
         Ok(match r {
-            Request::Register(_) => Response::Done,
+            Request::Register(_) | Request::GetChain(_) => Response::Done,
             Request::AddKeyPackages(k) => self.add_key_packages(tx, me, &k, now_ms)?,
             Request::ClaimKeyPackages(whose) => {
                 let mut out = Vec::new();
@@ -98,7 +103,6 @@ impl Service {
                 }
                 Response::KeyPackages(List(out))
             }
-            Request::GetChain(whose) => Response::Chain(List(tx.chain(whose)?)),
             Request::CreateGroup(c) => self.create(tx, me, &c, notices)?,
             Request::Commit(c) => self.commit(tx, me, &c, now_ms, notices)?,
             Request::Publish(p) => self.publish(tx, me, p, now_ms, notices)?,
@@ -110,8 +114,15 @@ impl Service {
                     return Err(Refusal::WentBack.into());
                 }
                 let mut entries = tx.read(f.group, device, f.after.max(seat.from), last, MAX_ENTRIES + 1)?;
-                let more = entries.len() > MAX_ENTRIES;
-                entries.truncate(MAX_ENTRIES);
+                let mut size = 0;
+                let fits = entries.iter().take(MAX_ENTRIES).take_while(|e| {
+                    size += e.bytes.0.len();
+                    size <= MAX_ANSWER
+                });
+                // One at least, whatever its size: it is never larger than a frame.
+                let fits = fits.count().max(1);
+                let more = entries.len() > fits;
+                entries.truncate(fits);
                 Response::Entries(Entries { group: f.group, entries: List(entries), more })
             }
             Request::ListGroups => {
@@ -263,6 +274,7 @@ impl Service {
             roster_epoch: 0,
             last_seq: 0,
             last: opened,
+            last_at: 0,
             by_name,
             opened,
             group_info,
@@ -360,7 +372,7 @@ impl Service {
             return Err(Refusal::Malformed.into());
         }
 
-        (row.last_seq, row.last) = (row.last_seq + 1, c.id);
+        (row.last_seq, row.last, row.last_at) = (row.last_seq + 1, c.id, now_ms.max(row.last_at));
         row.epoch = group.group_context().epoch().as_u64();
         if !change.is_only_keys() {
             row.roster_epoch = row.epoch;
@@ -368,7 +380,7 @@ impl Service {
         (row.group_info, row.tree) = (c.group_info.0.clone(), tree);
         let entry = Entry {
             seq: row.last_seq,
-            accepted_at: now_ms,
+            accepted_at: row.last_at,
             is_commit: true,
             yours: true,
             id: c.id,
@@ -454,11 +466,11 @@ impl Service {
                 stopped = Some(why);
                 break;
             }
-            (row.last_seq, row.last) = (row.last_seq + 1, m.id);
+            (row.last_seq, row.last, row.last_at) = (row.last_seq + 1, m.id, now_ms.max(row.last_at));
             seqs.push(row.last_seq);
             let entry = Entry {
                 seq: row.last_seq,
-                accepted_at: now_ms,
+                accepted_at: row.last_at,
                 is_commit: false,
                 yours: true,
                 id: m.id,

@@ -1,5 +1,6 @@
 use crate::content::{Content, KIND_LEAVE, MAX_BODY};
 use crate::db::{self, State};
+use crate::extra::{self, Profile, Setting, Settings, KIND_PROFILE, KIND_SETTINGS};
 use crate::group::{has_readers, ticket_key, want, Intent, Live, Me, Random, Tools};
 use crate::{Error, Res};
 use ed25519_dalek::SigningKey;
@@ -72,8 +73,14 @@ impl Setup {
             return Ok(None);
         };
         let me = Me { key: self.key, member: Member { account: admission.account(), device }, admission };
-        let tools =
-            Tools { crypto: RustCrypto::default(), me, live: Live::new(), known: BTreeMap::new(), random: self.random };
+        let tools = Tools {
+            crypto: RustCrypto::default(),
+            me,
+            live: Live::new(),
+            known: BTreeMap::new(),
+            random: self.random,
+            news: Vec::new(),
+        };
         let mut e = Engine {
             db: self.db,
             tools,
@@ -170,8 +177,29 @@ pub struct Message {
     /// It was refused for good. It stays in sight so that the person decides.
     pub failed: bool,
 }
+/// Something changed, and the app may be showing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum News {
+    /// A message came, or one of this device got its place.
+    Message(GroupId, MessageId),
+    /// The group itself: who is in it, how it is called, or whether this device is in.
+    Group(GroupId),
+    /// It is known now which devices an account has, or that it has none.
+    Person(AccountId),
+    Settings,
+}
+/// Which messages of a group. The hours are those of the server, in milliseconds, and are left out of the range.
+#[derive(Clone, Copy, Debug)]
+pub struct Query {
+    pub after: Option<u64>,
+    pub before: Option<u64>,
+    pub newest_first: bool,
+    pub limit: usize,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chat {
+    /// When this device first knew of it, in milliseconds.
+    pub born: u64,
     pub group: GroupId,
     pub state: State,
     pub cursor: u64,
@@ -195,14 +223,49 @@ fn clean(db: &Connection) -> Res<&Connection> {
     Ok(db)
 }
 
+/// Puts a message where it waits for its turn.
+fn write(db: &Connection, t: &mut Tools, group: GroupId, kind: u16, body: &[u8], now_ms: u64) -> Res<MessageId> {
+    let row = db::group(db, group)?
+        .filter(|r| !matches!(r.state, State::Out | State::Halted))
+        .ok_or(Error::No("writing where one is not"))?;
+    let id: MessageId = t.random();
+    let q = "UPDATE grp SET counter = counter + 1 WHERE id = ?1 RETURNING counter";
+    let counter: u64 = db.query_row(q, [&row.id.0], |r| r.get(0))?;
+    let c = Content { id, counter, sent_at: now_ms, kind, body: Blob(body.to_vec()) };
+    db.execute("INSERT INTO outbox(grp, id, content) VALUES(?1, ?2, ?3)", params![group.0, id, c.padded()])?;
+    let q = "INSERT INTO message(grp, id, device, account, counter, sent_at, kind, body) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+    let me = t.me.member;
+    db.execute(q, params![group.0, id, me.device.0, me.account.0, counter, now_ms, kind, body])?;
+    if kind < extra::KIND_HIDDEN {
+        t.news.push(News::Message(group, id));
+    }
+    Ok(id)
+}
+fn message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+    let (device, account) = (DeviceId(r.get(1)?), AccountId(r.get(2)?));
+    Ok(Message {
+        id: r.get(0)?,
+        device,
+        account,
+        seq: r.get(3)?,
+        sent_at: r.get(4)?,
+        accepted_at: r.get(5)?,
+        kind: r.get(6)?,
+        body: r.get(7)?,
+        failed: r.get(8)?,
+    })
+}
+
 impl Engine {
     /// All of it is kept, or nothing is. After an error the groups are read again from the database, because what is in
     /// memory may be ahead of it.
     fn step<T>(&mut self, f: impl FnOnce(&Connection, &mut Tools) -> Res<T>) -> Res<T> {
         let tx = clean(&self.db)?.unchecked_transaction()?;
+        let told = self.tools.news.len();
         let done = f(&self.db, &mut self.tools).and_then(|v| tx.commit().map(|()| v).map_err(Error::Db));
         if done.is_err() {
             self.tools.live.clear();
+            self.tools.news.truncate(told);
         }
         done
     }
@@ -304,18 +367,7 @@ impl Engine {
         if body.len() > MAX_BODY {
             return Err(Error::No("a message this long"));
         }
-        self.step(|db, t| {
-            let row = db::group(db, group)?.filter(|r| !matches!(r.state, State::Out | State::Halted)).ok_or(Error::No("writing where one is not"))?;
-            let id: MessageId = t.random();
-            let q = "UPDATE grp SET counter = counter + 1 WHERE id = ?1 RETURNING counter";
-            let counter: u64 = db.query_row(q, [&row.id.0], |r| r.get(0))?;
-            let c = Content { id, counter, sent_at: now_ms, kind, body: Blob(body.to_vec()) };
-            db.execute("INSERT INTO outbox(grp, id, content) VALUES(?1, ?2, ?3)", params![group.0, id, c.padded()])?;
-            let q = "INSERT INTO message(grp, id, device, account, counter, sent_at, kind, body) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
-            let me = t.me.member;
-            db.execute(q, params![group.0, id, me.device.0, me.account.0, counter, now_ms, kind, body])?;
-            Ok(id)
-        })
+        self.step(|db, t| write(db, t, group, kind, body, now_ms))
     }
 
     pub fn put_out(&mut self, group: GroupId, who: AccountId) -> Res<()> {
@@ -356,44 +408,185 @@ impl Engine {
     // ---- What the app reads ---------------------------------------------------------------------------------------
 
     pub fn chats(&self) -> Res<Vec<Chat>> {
-        let mut q = clean(&self.db)?.prepare_cached("SELECT id, policy FROM grp ORDER BY id")?;
-        let rows: Vec<([u8; 32], Option<Vec<u8>>)> =
-            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut q = clean(&self.db)?.prepare_cached("SELECT id, policy, born FROM grp ORDER BY id")?;
+        let rows: Vec<([u8; 32], Option<Vec<u8>>, u64)> =
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
         let mut out = Vec::new();
-        for (id, policy) in rows {
+        for (id, policy, born) in rows {
             let Some(r) = db::group(clean(&self.db)?, GroupId(id))? else { continue };
             let policy = policy.and_then(|p| GroupPolicy::from_bytes(&p).ok());
-            out.push(Chat { group: r.id, state: r.state, cursor: r.cursor, since: r.since, policy });
+            out.push(Chat { born, group: r.id, state: r.state, cursor: r.cursor, since: r.since, policy });
         }
         Ok(out)
     }
-    /// In the order of the group, and at the end what has not gone yet. `before` pages back.
+    /// In the order of the group, and at the end what has not gone yet. `before` pages back, by its place in the group.
     pub fn messages(&self, group: GroupId, before: Option<u64>, limit: usize) -> Res<Vec<Message>> {
-        let q = "SELECT id, device, account, seq, sent_at, accepted_at, kind, body,
-                   seq IS NULL AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.id = m.id)
-                 FROM message m WHERE grp = ?1 AND kind <> 65534 AND (?2 IS NULL OR seq < ?2)
-                 ORDER BY seq IS NOT NULL, seq DESC, counter DESC LIMIT ?3";
-        let row = |r: &rusqlite::Row<'_>| {
-            let (device, account) = (DeviceId(r.get(1)?), AccountId(r.get(2)?));
-            Ok(Message {
-                id: r.get(0)?,
-                device,
-                account,
-                seq: r.get(3)?,
-                sent_at: r.get(4)?,
-                accepted_at: r.get(5)?,
-                kind: r.get(6)?,
-                body: r.get(7)?,
-                failed: r.get(8)?,
-            })
-        };
-        let mut all: Vec<Message> = clean(&self.db)?
-            .prepare_cached(q)?
-            .query_map(params![group.0, before, limit as i64], row)?
-            .collect::<Result<_, _>>()?;
+        let mut all = self.look(group, (0, before.unwrap_or(i64::MAX as u64)), before.is_none(), true, limit)?;
         all.reverse();
         Ok(all)
     }
+    /// The same by the hour.
+    pub fn find(&self, group: GroupId, q: Query) -> Res<Vec<Message>> {
+        let db = clean(&self.db)?;
+        // The hours of a group never go back, so a range of them is a range of places.
+        let edge = |at: u64, what: &str| -> Res<Option<u64>> {
+            let q = format!(
+                "SELECT {what} FROM message WHERE grp = ?1 AND accepted_at IS NOT NULL AND accepted_at {} ?2",
+                if what == "max(seq)" { "<=" } else { ">=" }
+            );
+            Ok(db.query_row(&q, params![group.0, at.min(i64::MAX as u64)], |r| r.get(0))?)
+        };
+        let from = q.after.map(|a| edge(a, "max(seq)")).transpose()?.flatten().unwrap_or(0);
+        let until = q.before.map(|b| edge(b, "min(seq)")).transpose()?.flatten().unwrap_or(i64::MAX as u64);
+        let mut all = self.look(group, (from, until), true, q.newest_first, q.limit)?;
+        all.retain(|m| {
+            m.seq.is_some() || q.after.is_none_or(|a| m.sent_at > a) && q.before.is_none_or(|b| m.sent_at < b)
+        });
+        Ok(all)
+    }
+    fn look(
+        &self,
+        group: GroupId,
+        range: (u64, u64),
+        waiting: bool,
+        newest_first: bool,
+        limit: usize,
+    ) -> Res<Vec<Message>> {
+        const WHAT: &str = "SELECT id, device, account, seq, sent_at, accepted_at, kind, body,
+            seq IS NULL AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.id = m.id) FROM message m WHERE grp = ?1 AND kind < 65280";
+        let db = clean(&self.db)?;
+        let limit = limit.min(1 << 20);
+        let some = |tail: String, left: usize| -> Res<Vec<Message>> {
+            let mut q = db.prepare_cached(&format!("{WHAT} AND {tail} LIMIT {left}"))?;
+            let (from, until) = (range.0, range.1);
+            let all = q.query_map(params![group.0, from, until], message)?.collect::<Result<_, _>>()?;
+            Ok(all)
+        };
+        let way = if newest_first { "DESC" } else { "" };
+        let placed = |left| some(format!("seq > ?2 AND seq < ?3 ORDER BY seq {way}"), left);
+        let late = |left| {
+            if waiting {
+                some(format!("seq IS NULL AND ?2 <= ?3 ORDER BY sent_at {way}, counter {way}"), left)
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let mut all = if newest_first { late(limit)? } else { placed(limit)? };
+        let left = limit - all.len();
+        if left > 0 {
+            all.extend(if newest_first { placed(left)? } else { late(left)? });
+        }
+        Ok(all)
+    }
+    /// One message, wherever it is. Two devices can use the same name only on purpose: then, the first that came.
+    pub fn message(&self, id: MessageId) -> Res<Option<(GroupId, Message)>> {
+        let q = "SELECT id, device, account, seq, sent_at, accepted_at, kind, body,
+                   seq IS NULL AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.id = m.id), grp
+                 FROM message m WHERE id = ?1 AND kind < 65280 ORDER BY seq IS NULL, seq LIMIT 1";
+        let row = |r: &rusqlite::Row<'_>| Ok((GroupId(r.get(9)?), message(r)?));
+        Ok(clean(&self.db)?.prepare_cached(q)?.query_row([id], row).optional()?)
+    }
+    /// Everybody in a group, with the statement that says whose each device is.
+    pub fn papers(&mut self, group: GroupId) -> Res<Vec<SignedStatement>> {
+        self.step(|db, t| t.papers(db, group))
+    }
+    /// What happened since the last time that it was asked.
+    pub fn news(&mut self) -> Vec<News> {
+        let mut all = std::mem::take(&mut self.tools.news);
+        let mut seen = BTreeSet::new();
+        all.retain(|n| seen.insert(*n));
+        all
+    }
+    /// When to ask again although nothing happens: something was left for later.
+    pub fn wake_at(&self) -> Res<Option<u64>> {
+        let q = "SELECT min(at) FROM (SELECT o.at FROM owed o JOIN grp g ON g.id = o.grp WHERE g.state = 2
+                 UNION ALL SELECT i.retry_at FROM intent i JOIN grp g ON g.id = i.grp WHERE g.state = 2)";
+        Ok(clean(&self.db)?.query_row(q, [], |r| r.get(0))?)
+    }
+
+    // ---- How a group is called, and the settings of a person --------------------------------------------------------
+
+    pub fn profile(&self, group: GroupId) -> Res<Option<Profile>> {
+        extra::profile(clean(&self.db)?, group)
+    }
+    /// Only the owner and the admins. The others would not take it.
+    pub fn set_profile(&mut self, group: GroupId, texts: [&str; 3], now_ms: u64) -> Res<()> {
+        let me = &self.tools.me;
+        let mut p = Profile::new(&me.key, me.admission.clone(), group, texts, now_ms);
+        if let Some(old) = self.profile(group)?.filter(|o| o.stamp >= p.stamp) {
+            p = Profile::new(&me.key, me.admission.clone(), group, texts, old.stamp + 1);
+        }
+        let body = p.to_bytes();
+        self.step(|db, t| {
+            let row = db::group(db, group)?.ok_or(Error::No("no such group"))?;
+            let policy = if row.state == State::Active || row.state == State::Opening {
+                t.policy(db, group)?
+            } else {
+                return Err(Error::No("naming where one is not"));
+            };
+            if !extra::take_profile(db, group, &policy, &body, now_ms)? {
+                return Err(Error::No("naming without being an admin"));
+            }
+            t.news.push(News::Group(group));
+            write(db, t, group, KIND_PROFILE, &body, now_ms).map(|_| ())
+        })
+    }
+    pub fn setting(&self, name: &str) -> Res<Option<Vec<u8>>> {
+        extra::setting(clean(&self.db)?, name)
+    }
+    /// The settings whose name starts like this.
+    pub fn settings(&self, start: &str) -> Res<Vec<(String, Vec<u8>)>> {
+        extra::settings(clean(&self.db)?, start)
+    }
+    /// Kept here, and told to the other devices of this person. An empty value takes it away.
+    pub fn set(&mut self, some: &[(&str, &[u8])], now_ms: u64) -> Res<()> {
+        let own = self.open_own()?;
+        self.step(|db, t| {
+            for part in some.chunks(100) {
+                let mut new = Vec::new();
+                for (name, value) in part {
+                    if name.len() > 200 || value.len() > 4000 {
+                        return Err(Error::No("a setting this long"));
+                    }
+                    let q = "SELECT stamp FROM setting WHERE name = ?1";
+                    let old: Option<u64> = db.query_row(q, [name.as_bytes()], |r| r.get(0)).optional()?;
+                    let stamp = now_ms.max(old.map_or(0, |o| o + 1));
+                    let s = Setting { name: Blob(name.as_bytes().to_vec()), value: Blob(value.to_vec()), stamp };
+                    extra::keep_setting(db, &s)?;
+                    new.push(s);
+                }
+                let body = Settings { whole: false, all: List(new) }.to_bytes();
+                write(db, t, own, KIND_SETTINGS, &body, now_ms)?;
+            }
+            Ok(())
+        })
+    }
+    /// Says again, for whoever came in, how the group is called or how this person has things.
+    fn tell_newcomers(&mut self, group: GroupId, now_ms: u64) -> Res<()> {
+        self.step(|db, t| {
+            db.execute("DELETE FROM owed WHERE grp = ?1", [&group.0])?;
+            if t.policy(db, group)?.kind == Kind::OwnDevices {
+                for some in extra::all_settings(db)? {
+                    write(db, t, group, KIND_SETTINGS, &some.to_bytes(), now_ms)?;
+                }
+            } else if let Some(p) = extra::profile(db, group)? {
+                write(db, t, group, KIND_PROFILE, &p.to_bytes(), now_ms)?;
+            }
+            Ok(())
+        })
+    }
+
+    // ---- Other people -----------------------------------------------------------------------------------------------
+
+    /// Asks the server which devices an account has. [`News::Person`] says that it answered.
+    pub fn look_up(&mut self, account: AccountId) {
+        self.ask.chain(account);
+    }
+    /// What the account said about its devices, the last time that it was asked. Empty: it has never been here.
+    pub fn person(&self, account: AccountId) -> Res<Option<Vec<SignedStatement>>> {
+        extra::person(clean(&self.db)?, &account.0)
+    }
+
     /// What did not go as it should, to show it or to report it. No text, no names.
     pub fn troubles(&self) -> Res<Vec<Trouble>> {
         let mut q = clean(&self.db)?.prepare_cached("SELECT grp, seq, what FROM trouble ORDER BY n")?;
@@ -476,6 +669,9 @@ impl Engine {
             if let Some(r) = self.waiting(*g)? {
                 return Ok(Some(r));
             }
+        }
+        while let Some(g) = extra::owed(clean(&self.db)?, now_ms)? {
+            self.tell_newcomers(g, now_ms)?;
         }
         for g in &active {
             if let Some(r) = self.next_change(*g, now_ms)? {
@@ -761,6 +957,8 @@ impl Engine {
             for s in &papers {
                 db::revoke(db, s)?;
             }
+            extra::keep_person(db, &a.0, chain)?;
+            t.news.push(News::Person(a));
             db::groups_in(db, State::Active)?.into_iter().try_for_each(|g| t.settle(db, g, false))
         })?;
         if a == self.me().account {
