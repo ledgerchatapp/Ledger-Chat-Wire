@@ -26,6 +26,8 @@ fn chat(g: GroupId, c: &OldChat) -> Value {
         "kind": if c.peer.is_some() { "private" } else { "group" },
         "name": say(&c.name), "description": say(&c.description), "image": say(&c.image),
         "owner": c.owner.map(|a| hex(&a.0)), "admins": [], "announcements": false, "membersInvite": true,
+        // Whether this person was still in it when the old network was left.
+        "inside": c.inside,
         // What this conversation was called there: the app may have it written somewhere.
         "was": [hex(&c.was)],
     })
