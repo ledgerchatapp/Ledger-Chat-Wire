@@ -164,3 +164,81 @@ fn the_library_lets_in_a_false_name() -> Result<()> {
     assert!(ana.add(&mut group, &[false_bruno.key_package()?]).is_ok());
     Ok(())
 }
+
+/// WIRE_SPEC §10. The day that a suite falls, a group moves to another one without starting again (RFC 9420 §11.2): the old one
+/// stops for good, the new one is tied to it by a secret that only its members have, and the same people have to be in it.
+/// Here from the suite of today to one without ML-KEM: only for the rehearsal, because it is the other one that both providers have.
+#[test]
+fn a_group_moves_to_another_suite_and_the_old_one_stops() -> Result<()> {
+    move_to_another_suite(true)?;
+    // A welcome to the new one is worth nothing to who does not have the old one.
+    assert!(matches!(move_to_another_suite(false), Err(SpikeError("come in without the old one", _))));
+    Ok(())
+}
+
+fn move_to_another_suite(with_the_old_one: bool) -> Result<()> {
+    const OTHER: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+    let fail = |step: &'static str| move |e: String| SpikeError(step, e);
+    let mut p = pair(Rust::default(), Rust::default())?;
+    let name = GroupId::from_slice(b"the same chat, in the new suite");
+    let to = ReInitProposal::new(name.clone(), ProtocolVersion::Mls10, OTHER, Extensions::empty());
+
+    // One proposes it and commits it, and the other one takes both.
+    let (proposal, _) = p
+        .of_ana
+        .propose_reinit(&p.ana.provider, to.clone(), &p.ana.signer)
+        .map_err(|e| fail("propose")(format!("{e:?}")))?;
+    let message = read(&wire(&proposal)?)?.try_into_protocol_message().map_err(|e| fail("read")(format!("{e:?}")))?;
+    let taken = p.of_bruno.process_message(&p.bruno.provider, message).map_err(|e| fail("take")(format!("{e:?}")))?;
+    let ProcessedMessageContent::ProposalMessage(proposal) = taken.into_content() else {
+        return Err(SpikeError("take", "not a proposal".into()));
+    };
+    p.of_bruno
+        .store_pending_proposal(p.bruno.provider.storage(), *proposal)
+        .map_err(|e| fail("keep")(format!("{e:?}")))?;
+    let (commit, _, _) = p
+        .of_ana
+        .commit_to_pending_proposals(&p.ana.provider, &p.ana.signer)
+        .map_err(|e| fail("commit")(format!("{e:?}")))?;
+    p.of_ana.merge_pending_commit(&p.ana.provider).map_err(|e| fail("merge")(format!("{e:?}")))?;
+    p.bruno.open(&mut p.of_bruno, read(&wire(&commit)?)?)?;
+
+    // Nobody writes in the old one any more.
+    assert!(p.ana.say(&mut p.of_ana, b"still here?").is_err());
+    assert!(p.bruno.say(&mut p.of_bruno, b"still here?").is_err());
+
+    // The new one, with the keys of Bruno for the new suite.
+    let info =
+        |g: &MlsGroup| g.reinit_info(to.clone()).ok_or_else(|| SpikeError("what the old one leaves", "nothing".into()));
+    let bundle = p.bruno.key_package_for(OTHER)?;
+    let (mut of_ana, first) = MlsGroup::builder()
+        .use_ratchet_tree_extension(true)
+        .reinit(info(&p.of_ana)?)
+        .build_reinit(&p.ana.provider, &p.ana.signer, p.ana.who(), [bundle])
+        .map_err(|e| fail("the new one")(format!("{e:?}")))?;
+    of_ana.merge_pending_commit(&p.ana.provider).map_err(|e| fail("merge the new one")(format!("{e:?}")))?;
+    let (_, welcome, _) = first.into_messages();
+    let welcome = welcome.ok_or_else(|| SpikeError("welcome", "there is none".into()))?;
+    let MlsMessageBodyIn::Welcome(welcome) = MlsMessageIn::from(welcome).extract() else {
+        return Err(SpikeError("welcome", "it is another thing".into()));
+    };
+    let config = of_ana.configuration().clone();
+    if !with_the_old_one {
+        // An attempt that fails spends the keys that were left for the new suite: it cannot be tried twice.
+        return StagedWelcome::new_from_welcome(&p.bruno.provider, &config, welcome, None)
+            .map(|_| ())
+            .map_err(|e| fail("come in without the old one")(format!("{e:?}")));
+    }
+    let joined = StagedWelcome::build_from_reinit(&p.bruno.provider, &config, welcome, info(&p.of_bruno)?);
+    let mut of_bruno = joined
+        .and_then(JoinBuilder::build)
+        .and_then(|s| s.into_group(&p.bruno.provider))
+        .map_err(|e| fail("come into the new one")(format!("{e:?}")))?;
+    assert_eq!((of_bruno.ciphersuite(), of_bruno.group_id()), (OTHER, &name));
+    let sent = wire(&p.ana.say(&mut of_ana, b"the same people, another suite")?)?;
+    assert_eq!(
+        p.bruno.open(&mut of_bruno, read(&sent)?)?.as_deref(),
+        Some(b"the same people, another suite".as_slice())
+    );
+    Ok(())
+}

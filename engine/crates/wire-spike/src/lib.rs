@@ -54,6 +54,9 @@ impl<P: OpenMlsProvider> Device<P> {
         Ok(Self { provider, signer, credential })
     }
 
+    pub fn who(&self) -> CredentialWithKey {
+        self.credential.clone()
+    }
     /// What this device leaves on the server so that others can add it.
     pub fn key_package(&self) -> Result<KeyPackage> {
         self.key_package_for(SUITE)
