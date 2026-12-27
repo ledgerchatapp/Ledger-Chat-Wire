@@ -7,7 +7,7 @@ Revisión interna; no sustituye a una externa.
 
 | Fase | Estado | Prueba |
 |---|---|---|
-| F0 · ¿Se puede? | **En curso.** Hechas la 1, la 2 y la 6; la 3, en Chrome; de la 4, lo que se puede medir en un ordenador. Falta la 5 | `.github/workflows/wire-engine.yml` |
+| F0 · ¿Se puede? | **En curso.** Hechas la 1, la 2, la 3 y la 6; de la 4, lo que se puede medir en un ordenador. Falta la 5 | `.github/workflows/wire-engine.yml` |
 | F1 · Formatos y especificación | **Hecha** (#925). Falta que alguien de fuera la lea | `docs/protocol/WIRE_SPEC.md` |
 | F2 · Núcleo y simulador | **Hecha** (#925). Un millón de mensajes simulados: pendiente de la pasada de la noche | `engine/crates/wire-core`, `engine/crates/wire-sim`, `.github/workflows/wire.yml` |
 | F3 · Servidor | **En curso.** Funciona sobre PostgreSQL y aguanta que maten a uno de dos. Faltan el despliegue, la copia y su restauración, y la carga con 1.000 y 10.000 dispositivos | `engine/crates/wire-server`, `engine/kill-a-server.sh` |
@@ -19,7 +19,7 @@ Revisión interna; no sustituye a una externa.
 |---|---|---|
 | 1 · OpenMLS 0.10.0 con la suite `0x0011`, dos personas y un mensaje, en los tres navegadores | **Hecho** en Chromium 143, Firefox 144 y WebKit 26.0 | `engine/spike/run.mjs` |
 | 2 · Los dos proveedores criptográficos | Los dos funcionan y se entienden entre sí | `engine/crates/wire-spike/tests/works.rs` |
-| 3 · SQLite cifrado sobre OPFS | **Funciona en Chrome 159.** Firefox y WebKit los prueba el CI de este cambio | `engine/spike/store-run.mjs` |
+| 3 · SQLite cifrado sobre OPFS | **Hecho** en Chrome 159, Firefox 144 y WebKit 26.0 | `engine/spike/store-run.mjs` |
 | 4 · Medir | Hecho en ordenador. **Móvil real: sin verificar** | Abajo |
 | 5 · Importar una base real del SDK 5.2 | Sin empezar | |
 | 6 · Cómo se entrega el WebAssembly | Se compila en GitHub, dos veces y en dos ordenadores, y tienen que salir los mismos bytes. Railway no necesita Rust. Falta decidir cómo llega a la app | El trabajo «For the browser» |
@@ -69,9 +69,11 @@ Son dos ficheros. En uno solo pesarían algo menos. Faltan las reglas del grupo,
 - Con otra clave, sin clave o con una corta no se abre, y no se estropea.
 - Una segunda pestaña no puede abrirlo a la vez, y la primera sigue. La app necesitará que una pestaña mande.
 - Si alguien cambia un solo byte del disco, se nota.
-- Con el navegador entero matado 40 veces mientras escribía, 4.170 mensajes dados por guardados y ninguno perdido. La prueba sabe fallar: si el programa dice «guardado» antes de guardar, la detecta.
+- Con el navegador entero matado mientras escribía, ningún mensaje dado por guardado se ha perdido: 4.170 en 40 cortes en Chrome, 579 en 20 cortes en Firefox y 6.846 en 20 cortes en WebKit. La prueba sabe fallar: si el programa dice «guardado» antes de guardar, la detecta.
 
-**Sin verificar:** un móvil, un corte de luz y un disco lleno.
+En los ordenadores de GitHub, guardar un mensaje cuesta 24 ms en Firefox 144 y 0,8 ms en WebKit 26.0; abrir el historial, 60 y 28 ms.
+
+**Sin verificar:** un móvil, un corte de luz y un disco lleno. WebKit en un Mac no es Safari en un iPhone.
 
 ### El servidor
 
@@ -98,6 +100,7 @@ Red que pierde y repite, programas que mueren a mitad de una escritura y discos 
 - **Quien está dentro puede fingir que otro está escribiendo**, porque esa clave es del grupo. Vale para «escribiendo» y para nada que importe. Hay que decirlo en `WIRE_SPEC.md`.
 - **La ficha para entrar en un grupo va sin cifrar.** El servidor leería el nombre del grupo si lo pusiéramos ahí. Lo mismo, en ese fichero de pruebas.
 - **OpenMLS deja entrar a quien diga llamarse Bruno.** Comprobarlo es nuestro, siempre.
+- **En una ventana privada de Safari no hay dónde guardar.** El navegador contesta «operation failed for an unknown transient reason». La app tiene que decirlo con palabras claras antes de entrar, y no dejar que parezca una avería.
 - **Una clave de tamaño equivocado no da error.** Esa versión de SQLite3 Multiple Ciphers la toma por una contraseña y sigue. El tamaño lo comprobamos nosotros.
 - **Solo cabe un SQLite.** OpenMLS trae su propio almacén (`openmls_sqlite_storage`), que pide una versión concreta. Usamos la misma, y así sus claves y nuestros mensajes se podrán guardar en una sola transacción. Todavía no lo hemos probado.
 - **No todo es MIT.** La pieza que abre las bienvenidas (`hpke-rs`) tiene licencia MPL-2.0. Se puede usar sin cambiarla, y hay que decir dónde está su código al publicar la app. `NOTICE` se cambia en F6, cuando llegue a la gente.

@@ -21,24 +21,26 @@ const brotli = brotliCompressSync(raw, { params: { [constants.BROTLI_PARAM_QUALI
 
 const site = await serve('store-page.mjs'), name = process.env.BROWSER || 'chromium', pw = await import('playwright');
 const executablePath = process.env.BROWSER_PATH || undefined;
-const browser = await pw[name].launch({ executablePath }), who = `${name} ${browser.version()}`;
+// Always with a profile on the disk: in a private window WebKit has no private files for a page, and says it "failed for an unknown reason".
+const profiles = [], profile = () => { const dir = mkdtempSync(path.join(os.tmpdir(), 'wire-f0-')); profiles.push(dir); return dir; };
+const start = (dir) => pw[name].launchPersistentContext(dir, { executablePath });
 const ready = async (page) => {
   page.on('pageerror', (e) => console.log('     page error:', String(e).slice(0, 200)));
   await page.goto(site.url); await page.waitForFunction('window.ready');
   return page;
 };
 const MANY = Number(process.env.MANY || 20_000), CUTS = Number(process.env.CUTS || 20);
-let page = await ready(await browser.newPage());
+const first = await start(profile()), who = `${name} ${first.browser()?.version() ?? ''}`.trim();
+let page = await ready(await first.newPage());
 const r = await page.evaluate((w) => window.store(w).catch((e) => ({ error: `${e?.message ?? e}` })), { many: MANY });
-await browser.close();
+await first.close();
 
 // The whole browser is killed, and not only the worker: Chrome lets a worker that was ended go on for a while, and then nothing is
 // lost whatever the code does. The same profile is opened again afterwards.
-const key = [...randomBytes(32)], dir = mkdtempSync(path.join(os.tmpdir(), 'wire-f0-')), cuts = [];
-const start = async () => pw[name].launchPersistentContext(dir, { executablePath });
+const key = [...randomBytes(32)], dir = profile(), cuts = [];
 const processes = () => execFileSync('ps', ['-axww', '-o', 'pid=,args='], { encoding: 'utf8', maxBuffer: 1e8 }).split('\n').filter((l) => l.includes(dir)).map((l) => Number(l.trim().split(' ')[0]));
 for (let i = 0, next = 0; i < CUTS && !r.error; i += 1) {
-  let c = await start(), heard = next - 1, wrong = '';
+  let c = await start(dir), heard = next - 1, wrong = '';
   await c.exposeFunction('kept', (n) => { if (typeof n === 'number') heard = n; else wrong = n; });
   page = await ready(await c.newPage());
   const mine = processes(); // Looked up before: it takes longer than writing a message.
@@ -49,12 +51,13 @@ for (let i = 0, next = 0; i < CUTS && !r.error; i += 1) {
   await c.close().catch(() => {});
   await new Promise((ok) => setTimeout(ok, 100)); // What it had already said is still on its way.
   const said = heard + 1;
-  c = await start(); page = await ready(await c.newPage());
+  c = await start(dir); page = await ready(await c.newPage());
   const s = await page.evaluate((w) => window.afterDeath(w).catch((e) => ({ found: [], count: 0, whole: `${e?.message ?? e}` })), { key });
   cuts.push({ killed, wrote: said - next, lost: Math.max(0, said - s.count), whole: wrong || s.whole, found: s.found });
   next = s.count; await c.close();
 }
-rmSync(dir, { recursive: true, force: true }); site.close();
+for (const d of profiles) rmSync(d, { recursive: true, force: true });
+site.close();
 writeFileSync(path.join(here, `report-store-${name}.json`), JSON.stringify({ browser: who, bytes: raw.length, brotli, many: MANY, ...r, cuts }, null, 2) + '\n');
 let bad = 0;
 const say = (ok, words) => { if (!ok) bad += 1; console.log(`${ok ? 'ok  ' : 'FAIL'} ${who}: ${words}`); };
