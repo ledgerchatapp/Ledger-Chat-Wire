@@ -2,7 +2,7 @@
 # Two servers on one PostgreSQL, real devices on both, and in the middle one of the servers is killed without warning.
 # Every message that was taken has to be on both sides, once and in the same order.
 #
-#   WIRE_DATABASE_URL="host=127.0.0.1 user=postgres password=wire dbname=wire" ./kill-a-server.sh [pairs] [messages] [ms]
+#   WIRE_DATABASE_URL="host=127.0.0.1 user=postgres password=wire dbname=wire sslmode=disable" ./kill-a-server.sh [pairs] [messages] [ms]
 set -euo pipefail
 cd "$(dirname "$0")"
 PAIRS=${1:-40}; MESSAGES=${2:-60}; EVERY=${3:-250}
