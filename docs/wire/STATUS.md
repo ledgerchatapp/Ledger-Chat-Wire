@@ -7,7 +7,7 @@ Revisión interna; no sustituye a una externa.
 
 | Fase | Estado | Prueba |
 |---|---|---|
-| F0 · ¿Se puede? | **En curso.** Hechas la 1, la 2 y la 6; la 3, en Chrome; de la 4, lo que se puede medir en un ordenador. Falta la 5 | `.github/workflows/wire-engine.yml` |
+| F0 · ¿Se puede? | **En curso.** Hechas la 1, la 2, la 3 y la 6; de la 4, lo que se puede medir en un ordenador. Falta la 5 | `.github/workflows/wire-engine.yml` |
 | F1 en adelante | Los formatos, las reglas, el servidor y el motor de un dispositivo están en #925, de otra sesión | `docs/protocol/WIRE_SPEC.md`, `.github/workflows/wire.yml` |
 
 ### F0, tarea a tarea
@@ -16,7 +16,7 @@ Revisión interna; no sustituye a una externa.
 |---|---|---|
 | 1 · OpenMLS 0.10.0 con la suite `0x0011`, dos personas y un mensaje, en los tres navegadores | **Hecho** en Chromium 143, Firefox 144 y WebKit 26.0 | `engine/spike/run.mjs` |
 | 2 · Los dos proveedores criptográficos | Los dos funcionan y se entienden entre sí | `engine/crates/wire-spike/tests/works.rs` |
-| 3 · SQLite cifrado sobre OPFS | **Funciona en Chrome 159 y Firefox 144.** WebKit lo prueba el CI de este cambio | `engine/spike/store-run.mjs` |
+| 3 · SQLite cifrado sobre OPFS | **Hecho** en Chrome 159, Firefox 144 y WebKit 26.0 | `engine/spike/store-run.mjs` |
 | 4 · Medir | Hecho en ordenador. **Móvil real: sin verificar** | Abajo |
 | 5 · Importar una base real del SDK 5.2 | Sin empezar | |
 | 6 · Cómo se entrega el WebAssembly | Se compila en GitHub, dos veces y en dos ordenadores, y tienen que salir los mismos bytes. Railway no necesita Rust. Falta decidir cómo llega a la app | El trabajo «For the browser» |
@@ -66,11 +66,11 @@ Son dos ficheros. En uno solo pesarían algo menos. Faltan las reglas del grupo,
 - Con otra clave, sin clave o con una corta no se abre, y no se estropea.
 - Una segunda pestaña no puede abrirlo a la vez, y la primera sigue. La app necesitará que una pestaña mande.
 - Si alguien cambia un solo byte del disco, se nota.
-- Con el navegador entero matado mientras escribía, ningún mensaje dado por guardado se ha perdido: 4.170 en 40 cortes en Chrome y 579 en 20 cortes en Firefox. La prueba sabe fallar: si el programa dice «guardado» antes de guardar, la detecta.
+- Con el navegador entero matado mientras escribía, ningún mensaje dado por guardado se ha perdido: 4.170 en 40 cortes en Chrome, 579 en 20 cortes en Firefox y 6.846 en 20 cortes en WebKit. La prueba sabe fallar: si el programa dice «guardado» antes de guardar, la detecta.
 
-En Firefox 144, en el ordenador de GitHub, guardar un mensaje cuesta 24 ms y abrir el historial, 60 ms.
+En los ordenadores de GitHub, guardar un mensaje cuesta 24 ms en Firefox 144 y 0,8 ms en WebKit 26.0; abrir el historial, 60 y 28 ms.
 
-**Sin verificar:** WebKit, un móvil, un corte de luz y un disco lleno.
+**Sin verificar:** un móvil, un corte de luz y un disco lleno. WebKit en un Mac no es Safari en un iPhone.
 
 ## Lo que ha salido por el camino
 
