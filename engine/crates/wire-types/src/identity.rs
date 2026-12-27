@@ -46,7 +46,12 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+/// The name of the opening of a group: that of its entry 0.
+pub fn opening(group_info: &[u8]) -> [u8; 16] {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, ..] = sha256(&[group_info]);
+    [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p]
+}
+pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();
     parts.iter().for_each(|p| h.update(p));
     h.finalize().into()

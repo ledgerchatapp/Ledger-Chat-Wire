@@ -15,10 +15,13 @@ pub struct GroupRow {
     /// The last epoch in which somebody came, went, or a rule changed.
     pub roster_epoch: u64,
     pub last_seq: u64,
+    /// The name of the last entry.
+    pub last: MessageId,
     /// A channel: whoever has its name, which cannot be guessed, may ask how to come in.
     pub by_name: bool,
-    /// Who opened it: if the answer got lost, it is told again.
-    pub creator: DeviceId,
+    /// The name of its opening. If the answer got lost it is told again; another group with the same name,
+    /// even from the same device, is another group.
+    pub opened: MessageId,
     pub group_info: Vec<u8>,
     pub tree: Vec<u8>,
 }
@@ -32,6 +35,13 @@ pub struct Seat {
     pub from: u64,
     /// …up to here, once it is out.
     pub until: Option<u64>,
+}
+
+pub struct NewWelcome<'a> {
+    pub group: GroupId,
+    pub seq: u64,
+    pub welcome: &'a [u8],
+    pub tree: &'a [u8],
 }
 
 pub trait Tx {
@@ -55,13 +65,17 @@ pub trait Tx {
     /// False if somebody opened it first.
     fn insert_group(&mut self, row: &GroupRow) -> Stored<bool>;
     fn update_group(&mut self, row: &GroupRow) -> Stored<()>;
-    /// Only the number of the last entry: writing a message does not rewrite the tree.
+    /// Only the number and the name of the last entry: writing a message does not rewrite the tree.
     fn count_entries(&mut self, row: &GroupRow) -> Stored<()>;
     fn append(&mut self, group: GroupId, by: DeviceId, entry: &Entry) -> Stored<()>;
     /// What this device already sent with this name. By its name alone, somebody else could silence a message by being
     /// first with its name, which the server sees.
     fn find(&mut self, group: GroupId, by: DeviceId, id: MessageId) -> Stored<Option<u64>>;
     /// What is in the log after a point, as `who` has to see it.
+    /// The name of the entry in a place, if it is still kept. In place 0 is the opening.
+    fn named(&mut self, group: GroupId, seq: u64) -> Stored<Option<MessageId>>;
+    /// The last of these entries that is here, if there is any.
+    fn common(&mut self, group: GroupId, places: &[Place]) -> Stored<Option<u64>>;
     fn read(&mut self, group: GroupId, who: DeviceId, after: u64, until: u64, limit: usize) -> Stored<Vec<Entry>>;
 
     fn seat(&mut self, group: GroupId, device: DeviceId) -> Stored<Option<Seat>>;
@@ -71,11 +85,14 @@ pub trait Tx {
     fn add_person(&mut self, group: GroupId, account: AccountId) -> Stored<()>;
     fn remove_person(&mut self, group: GroupId, account: AccountId) -> Stored<()>;
     fn belongs(&mut self, account: AccountId, group: GroupId) -> Stored<bool>;
-    fn groups_of(&mut self, account: AccountId) -> Stored<Vec<GroupHead>>;
+    /// Each with the name of its last entry.
+    fn groups_of(&mut self, account: AccountId) -> Stored<Vec<(GroupHead, MessageId)>>;
     /// Accounts with a device still in the group that no longer speaks for them.
     fn gone(&mut self, group: GroupId) -> Stored<Vec<AccountId>>;
 
-    fn add_welcome(&mut self, device: DeviceId, group: GroupId, seq: u64, welcome: &[u8], tree: &[u8]) -> Stored<()>;
+    /// Its number is the hour, or one more than the last: a server put back from a copy never gives again a number that
+    /// a device already confirmed.
+    fn add_welcome(&mut self, device: DeviceId, w: &NewWelcome<'_>, now_ms: u64) -> Stored<()>;
     /// Whether this device has a welcome to this group that it has not taken.
     fn has_welcome(&mut self, device: DeviceId, group: GroupId) -> Stored<bool>;
     /// Drops the ones up to `after` and gives the next.

@@ -84,7 +84,7 @@ impl Tx for MemDb {
     }
     fn count_entries(&mut self, row: &GroupRow) -> Stored<()> {
         if let Some(g) = self.groups.get_mut(&row.id) {
-            g.last_seq = row.last_seq;
+            (g.last_seq, g.last) = (row.last_seq, row.last);
         }
         Ok(())
     }
@@ -125,20 +125,32 @@ impl Tx for MemDb {
     fn belongs(&mut self, account: AccountId, group: GroupId) -> Stored<bool> {
         Ok(self.people.contains(&(account, group)))
     }
-    fn groups_of(&mut self, account: AccountId) -> Stored<Vec<GroupHead>> {
+    fn named(&mut self, group: GroupId, seq: u64) -> Stored<Option<MessageId>> {
+        let opened = self.groups.get(&group).filter(|_| seq == 0).map(|g| g.opened);
+        Ok(opened.or_else(|| self.log.get(&(group, seq)).map(|e| e.1.id)))
+    }
+    fn common(&mut self, group: GroupId, places: &[Place]) -> Stored<Option<u64>> {
+        let mut here = None;
+        for p in places {
+            here = here.max((self.named(group, p.seq)? == Some(p.id)).then_some(p.seq));
+        }
+        Ok(here)
+    }
+    fn groups_of(&mut self, account: AccountId) -> Stored<Vec<(GroupHead, MessageId)>> {
         let all = (account, GroupId([0; 32]))..=(account, GroupId([255; 32]));
         let ids = self.people.range(all).map(|p| p.1);
-        Ok(ids.filter_map(|g| self.groups.get(&g)).map(|g| GroupHead { group: g.id, last_seq: g.last_seq }).collect())
+        let all = ids.filter_map(|g| self.groups.get(&g));
+        Ok(all.map(|g| (GroupHead { group: g.id, last_seq: g.last_seq }, g.last)).collect())
     }
     fn gone(&mut self, group: GroupId) -> Stored<Vec<AccountId>> {
         let seats = self.seats(group)?;
         let out = seats.iter().filter(|s| s.until.is_none() && !self.devices.get(&s.device).is_some_and(|d| d.1));
         Ok(out.map(|s| s.account).collect::<BTreeSet<_>>().into_iter().collect())
     }
-    fn add_welcome(&mut self, device: DeviceId, group: GroupId, seq: u64, welcome: &[u8], tree: &[u8]) -> Stored<()> {
-        self.welcome_number += 1;
-        let number = self.welcome_number;
-        let (welcome, tree) = (Blob(welcome.to_vec()), Blob(tree.to_vec()));
+    fn add_welcome(&mut self, device: DeviceId, w: &NewWelcome<'_>, now_ms: u64) -> Stored<()> {
+        self.welcome_number = now_ms.max(self.welcome_number + 1);
+        let (number, group, seq) = (self.welcome_number, w.group, w.seq);
+        let (welcome, tree) = (Blob(w.welcome.to_vec()), Blob(w.tree.to_vec()));
         self.welcomes.insert((device, number), Welcome { number, group, seq, welcome, tree });
         Ok(())
     }

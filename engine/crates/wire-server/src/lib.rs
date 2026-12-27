@@ -14,7 +14,7 @@ pub mod store;
 use openmls::prelude::{tls_codec::DeserializeBytes, tls_codec::Serialize, *};
 use openmls_memory_storage::MemoryStorage;
 use openmls_rust_crypto::RustCrypto;
-use store::{GroupRow, Seat, StoreError, Tx};
+use store::{GroupRow, NewWelcome, Seat, StoreError, Tx};
 use wire_policy::{check_commit, check_group, member, Change, CommitView, GroupPolicy, Kind, Member, SUITE};
 use wire_types::{Commit, GroupId, KeyPackages, *};
 
@@ -82,7 +82,7 @@ impl Service {
         notices: &mut Vec<Notice>,
     ) -> Done<Response> {
         if let Request::Register(r) = r {
-            return self.register(tx, device, &r.chain.0);
+            return self.register(tx, device, &r.chain.0, notices);
         }
         let account = tx.account_of(device)?.ok_or(Refusal::NotAllowed)?;
         let me = Member { account, device };
@@ -105,6 +105,10 @@ impl Service {
             Request::Fetch(f) => {
                 let seat = tx.seat(f.group, device)?.ok_or(Refusal::NotFound)?;
                 let last = seat.until.unwrap_or(u64::MAX);
+                let knows = f.last != MessageId::default();
+                if knows && tx.named(f.group, f.after)?.is_some_and(|here| here != f.last) {
+                    return Err(Refusal::WentBack.into());
+                }
                 let mut entries = tx.read(f.group, device, f.after.max(seat.from), last, MAX_ENTRIES + 1)?;
                 let more = entries.len() > MAX_ENTRIES;
                 entries.truncate(MAX_ENTRIES);
@@ -112,10 +116,10 @@ impl Service {
             }
             Request::ListGroups => {
                 let mut all = Vec::new();
-                for head in tx.groups_of(account)? {
+                for (head, last) in tx.groups_of(account)? {
                     let mut gone = tx.gone(head.group)?;
                     gone.truncate(16);
-                    all.push(GroupState { head, gone: List(gone) });
+                    all.push(GroupState { head, last, gone: List(gone) });
                 }
                 Response::Groups(List(all))
             }
@@ -123,24 +127,50 @@ impl Service {
                 let row = self.visible(tx, group, me, true)?;
                 Response::JoinInfo(JoinInfo { group, group_info: Blob(row.group_info), tree: Blob(row.tree) })
             }
+            Request::Common(p) => {
+                let seat = tx.seat(p.group, device)?.ok_or(Refusal::NotFound)?;
+                let until = seat.until.unwrap_or(u64::MAX);
+                let mut read = p.read.0;
+                read.retain(|x| x.seq >= seat.from && x.seq <= until);
+                Response::Common(tx.common(p.group, &read)?)
+            }
             Request::FetchWelcomes(after) => Response::Welcomes(List(tx.welcomes(device, after, 16)?)),
             Request::AppendStatement(s) => {
+                let account = s.account();
                 tx.lock_chain(account)?;
-                let known = Devices::from_chain(account, &tx.chain(account)?).map_err(malformed)?;
-                known.then(account, &s).map_err(malformed)?;
-                tx.append_statement(account, &s)?;
-                // Whoever shares a group with a device that left has to take it out.
-                for g in tx.groups_of(account)? {
-                    for s in tx.seats(g.group)?.iter().filter(|s| s.until.is_none()) {
-                        notices.push((s.device, Push::Account(account)));
+                let chain = tx.chain(account)?;
+                if !chain.iter().any(|k| k.statement == s.statement) {
+                    Devices::from_chain(account, &chain).map_err(malformed)?.then(account, &s).map_err(malformed)?;
+                    if s.statement.admit && tx.account_of(s.statement.device)?.is_some() {
+                        return Err(Refusal::NotAllowed.into());
                     }
+                    self.said(tx, &s, notices)?;
                 }
                 Response::Done
             }
         })
     }
 
-    fn register(&self, tx: &mut dyn Tx, device: DeviceId, chain: &[SignedStatement]) -> Done<Response> {
+    /// Keeps a statement that was checked. If it takes a device out, whoever shares a group with it has to know.
+    fn said(&self, tx: &mut dyn Tx, s: &SignedStatement, notices: &mut Vec<Notice>) -> Done<()> {
+        let account = s.account();
+        tx.append_statement(account, s)?;
+        if !s.statement.admit {
+            for (g, _) in tx.groups_of(account)? {
+                let there = tx.seats(g.group)?;
+                notices.extend(there.iter().filter(|s| s.until.is_none()).map(|s| (s.device, Push::Account(account))));
+            }
+        }
+        Ok(())
+    }
+
+    fn register(
+        &self,
+        tx: &mut dyn Tx,
+        device: DeviceId,
+        chain: &[SignedStatement],
+        notices: &mut Vec<Notice>,
+    ) -> Done<Response> {
         let account = chain.first().ok_or(Refusal::Malformed)?.account();
         tx.lock_chain(account)?;
         let known = tx.chain(account)?;
@@ -160,7 +190,7 @@ impl Service {
             }
         }
         for s in new {
-            tx.append_statement(account, s)?;
+            self.said(tx, s, notices)?;
         }
         Ok(Response::Done)
     }
@@ -224,6 +254,7 @@ impl Service {
         if !alone || s.group.group_context().epoch().as_u64() != 0 || !s.policy.is_owner(&me.account) {
             return Err(Refusal::AgainstPolicy.into());
         }
+        let opened = opening(&c.group_info.0);
         let (group_info, tree) = (c.group_info.0.clone(), c.tree.0.clone());
         let by_name = s.policy.kind == Kind::Channel;
         let row = GroupRow {
@@ -231,13 +262,14 @@ impl Service {
             epoch: 0,
             roster_epoch: 0,
             last_seq: 0,
+            last: opened,
             by_name,
-            creator: me.device,
+            opened,
             group_info,
             tree,
         };
         if !tx.insert_group(&row)? {
-            let mine = tx.lock_group(c.group)?.is_some_and(|r| r.creator == me.device);
+            let mine = tx.lock_group(c.group)?.is_some_and(|r| r.opened == opened);
             // The answer got lost the first time; or somebody else opened it before.
             return if mine {
                 Ok(Response::Accepted(Accepted { group: c.group, seq: 0 }))
@@ -273,8 +305,10 @@ impl Service {
         }
         let message = MlsMessageIn::tls_deserialize_exact_bytes(&c.commit.0).map_err(malformed)?;
         let message = message.try_into_protocol_message().map_err(malformed)?;
-        if message.epoch().as_u64() < row.epoch {
-            return Err(Refusal::EpochMoved.into());
+        match message.epoch().as_u64() {
+            e if e < row.epoch => return Err(Refusal::EpochMoved.into()),
+            e if e > row.epoch => return Err(Refusal::WentBack.into()),
+            _ => {}
         }
         let now = now_ms / 1000;
         let Standing { mut group, seats, .. } = self.standing(c.group, &row.group_info, &row.tree)?;
@@ -326,7 +360,7 @@ impl Service {
             return Err(Refusal::Malformed.into());
         }
 
-        row.last_seq += 1;
+        (row.last_seq, row.last) = (row.last_seq + 1, c.id);
         row.epoch = group.group_context().epoch().as_u64();
         if !change.is_only_keys() {
             row.roster_epoch = row.epoch;
@@ -341,12 +375,13 @@ impl Service {
             bytes: Blob(c.commit.0.clone()),
         };
         tx.append(c.group, me.device, &entry)?;
-        self.seat_people(tx, &row, &next.policy, &change, c.welcome.as_ref().map(|w| w.0.as_slice()), notices)?;
+        self.seat_people(tx, &row, &next.policy, &change, c.welcome.as_ref().map(|w| w.0.as_slice()), now_ms, notices)?;
         tx.update_group(&row)?;
         tell(tx, &row, me.device, notices)?;
         Ok(Response::Accepted(Accepted { group: c.group, seq: row.last_seq }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn seat_people(
         &self,
         tx: &mut dyn Tx,
@@ -354,6 +389,7 @@ impl Service {
         policy: &GroupPolicy,
         change: &Change,
         welcome: Option<&[u8]>,
+        now_ms: u64,
         notices: &mut Vec<Notice>,
     ) -> Done<()> {
         for m in &change.removed {
@@ -379,7 +415,8 @@ impl Service {
                 }
             }
             if let Some(w) = welcome {
-                tx.add_welcome(m.device, row.id, row.last_seq, w, &row.tree)?;
+                let new = NewWelcome { group: row.id, seq: row.last_seq, welcome: w, tree: &row.tree };
+                tx.add_welcome(m.device, &new, now_ms)?;
                 notices.push((m.device, Push::Welcome));
             }
         }
@@ -417,7 +454,7 @@ impl Service {
                 stopped = Some(why);
                 break;
             }
-            row.last_seq += 1;
+            (row.last_seq, row.last) = (row.last_seq + 1, m.id);
             seqs.push(row.last_seq);
             let entry = Entry {
                 seq: row.last_seq,
@@ -444,8 +481,11 @@ fn check_sealed(row: &GroupRow, bytes: &[u8]) -> Result<(), Refusal> {
     let m = m.try_into_protocol_message().map_err(malformed)?;
     let epoch = m.epoch().as_u64();
     let sealed = matches!(m, ProtocolMessage::PrivateMessage(_)) && m.content_type() == ContentType::Application;
-    if !sealed || m.group_id().as_slice() != row.id.0 || epoch > row.epoch {
+    if !sealed || m.group_id().as_slice() != row.id.0 {
         return Err(Refusal::Malformed);
+    }
+    if epoch > row.epoch {
+        return Err(Refusal::WentBack);
     }
     if epoch < row.roster_epoch || epoch + PAST_EPOCHS < row.epoch {
         return Err(Refusal::EpochTooOld);

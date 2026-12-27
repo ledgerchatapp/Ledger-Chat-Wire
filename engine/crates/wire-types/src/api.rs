@@ -13,6 +13,8 @@ pub const MAX_ENTRIES: usize = 256;
 pub const MAX_BATCH: usize = 32;
 pub const MAX_GROUPS: usize = 10_000;
 pub const MAX_KEY_PACKAGES: usize = 50;
+/// Entries that a device names at once to find where its past and the server's part.
+pub const MAX_PLACES: usize = 512;
 /// The largest request or answer there is.
 pub const MAX_FRAME: usize = 32 << 20;
 
@@ -25,6 +27,7 @@ wire_struct! {
         /// Handed out when the others run out, as many times as it takes.
         pub last_resort: Option<Blob<MAX_KEY_PACKAGE>>,
     }
+    /// Its own name, that of entry 0, is the beginning of the SHA-256 of its `group_info`.
     pub struct CreateGroup {
         pub group: GroupId,
         pub group_info: Blob<MAX_COMMIT>,
@@ -50,7 +53,16 @@ wire_struct! {
         pub group: GroupId,
         pub messages: List<Sealed, MAX_BATCH>,
     }
-    pub struct Fetch { pub group: GroupId, pub after: u64 }
+    pub struct Fetch {
+        pub group: GroupId,
+        pub after: u64,
+        /// The name of the entry at `after`, or zeros if the device came in there and did not see it. If the server has
+        /// another in that place, it went back to an old copy of itself and wrote on from there.
+        pub last: MessageId,
+    }
+    /// An entry that a device has read, and where.
+    pub struct Place { pub seq: u64, pub id: MessageId }
+    pub struct Places { pub group: GroupId, pub read: List<Place, MAX_PLACES> }
     pub struct Entry {
         /// 1, 2, 3… in its group, with no gaps.
         pub seq: u64,
@@ -88,6 +100,9 @@ wire_struct! {
     /// A group of this person, for a device that comes back.
     pub struct GroupState {
         pub head: GroupHead,
+        /// The name of its last entry. Before the first, that of its opening: two groups opened with the same name, one of
+        /// them lost, are not the same group.
+        pub last: MessageId,
         /// Accounts with a device in it that is no longer theirs. Somebody has to take it out.
         pub gone: List<AccountId, 16>,
     }
@@ -118,6 +133,8 @@ wire_enum! {
         /// Welcomes after this number; the ones up to it can go.
         11 => FetchWelcomes(u64),
         12 => AppendStatement(SignedStatement),
+        /// Which of these entries does the server still have? Asked when it seems to have gone back.
+        13 => Common(Places),
     }
 }
 wire_enum! {
@@ -137,6 +154,8 @@ wire_enum! {
         9 => TooMany,
         /// Somebody already let this device in, and its welcome is here. Coming in by itself now would skip what was said since.
         10 => WelcomeWaiting,
+        /// The device is ahead of the server, or read something else in that place: the server was put back from a copy.
+        11 => WentBack,
     }
 }
 wire_enum! {
@@ -153,6 +172,8 @@ wire_enum! {
         10 => Welcomes(List<Welcome, 16>),
         /// How many of its one-use key packages are left.
         11 => KeyPackageCount(u32),
+        /// The last of those entries that the server has, if it has any.
+        12 => Common(Option<u64>),
     }
 }
 wire_enum! {
