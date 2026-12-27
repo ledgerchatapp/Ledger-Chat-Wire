@@ -1,0 +1,17 @@
+{
+  "what": "Made by lib/wire/token.ts with a key that was thrown away. Good only at the hour in \"now\".",
+  "now": 1800000000,
+  "account": "673c5ae5f584c8f1",
+  "keys": {
+    "keys": [
+      {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "Qw68rbvpKqAkxQup1fUFBk8Ur58Eei9pI-IPokXf4gc",
+        "y": "YtG9X1grEqu0PJq04qlVHxL5sQSVB6ouTpo0hFvOQ64",
+        "kid": "wire-1800000000000"
+      }
+    ]
+  },
+  "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6IndpcmUtMTgwMDAwMDAwMDAwMCJ9.eyJhY2MiOiI2NzNjNWFlNWY1ODRjOGYxYjJiYzI4ODZiZGJlYmQ4N2I5NTBkYjE2ZWNkM2Y4MTgwMzY3NjYwMmI1MDk3YmYxIiwiaXNzIjoiaHR0cHM6Ly9sZWRnZXJjaGF0Lm9yZyIsImF1ZCI6IndpcmUiLCJpYXQiOjE4MDAwMDAwMDAsImV4cCI6MTgwMDAwMDYwMH0.xcN1av4s0bwy5_jZ4ehS1Z533c-G2cyqK5xURnaxWlmrrxTnGxS60zzlsLDDFi0qpAyEb3BYHXuA_XqrwyMt0w"
+}

@@ -92,7 +92,7 @@ struct Shared {
 }
 
 /// One connection to the database, one request at a time, each in its own transaction.
-fn work(url: &str, jobs: &Mutex<std_mpsc::Receiver<Job>>, shared: &Shared) {
+fn work(db: &pg::Database, jobs: &Mutex<std_mpsc::Receiver<Job>>, shared: &Shared) {
     let service = Service::default();
     let mut client = None;
     loop {
@@ -100,7 +100,7 @@ fn work(url: &str, jobs: &Mutex<std_mpsc::Receiver<Job>>, shared: &Shared) {
         let Ok(job) = next else { return };
         let answer = match &mut client {
             Some(c) => Some(c),
-            None => match pg::connect(url) {
+            None => match db.connect() {
                 Ok(c) => Some(client.insert(c)),
                 Err(e) => {
                     log(&format!("no database: {}", e.0));
@@ -157,11 +157,11 @@ fn transact(
 }
 
 /// What any of the machines did reaches the devices of this one.
-fn listen(url: &str, shared: &Shared) {
+fn listen(db: &pg::Database, shared: &Shared) {
     use fallible_iterator::FallibleIterator;
     loop {
         let done = (|| -> Result<(), wire_server::store::StoreError> {
-            let mut c = pg::connect(url)?;
+            let mut c = db.connect()?;
             c.batch_execute("LISTEN wire")?;
             let mut all = c.notifications();
             let mut all = all.blocking_iter();
@@ -303,7 +303,7 @@ async fn inside(listener: TcpListener, shared: Arc<Shared>) {
 
 #[tokio::main]
 async fn main() -> Result<(), Fault> {
-    let url = env("WIRE_DATABASE_URL", None)?;
+    let db = pg::Database::new(env("WIRE_DATABASE_URL", None)?, std::env::var("WIRE_DATABASE_CA").ok().as_deref())?;
     let gate = Gate::new(&env("WIRE_TOKEN_KEYS", None)?, &env("WIRE_ISSUER", Some("https://ledgerchat.org"))?)?;
     let name = env("WIRE_NAME", Some("org.ledgerchat.wire"))?;
     let origins = env("WIRE_ORIGINS", Some("https://ledgerchat.org,https://www.ledgerchat.org"))?
@@ -316,21 +316,19 @@ async fn main() -> Result<(), Fault> {
     let (jobs, queue) = std_mpsc::sync_channel(QUEUE);
     let queue = Arc::new(Mutex::new(queue));
     let shared = Arc::new(Shared { gate, name, origins, jobs, hub: Hub::default(), count: Counters::default() });
-    let days = url.clone();
-    tokio::task::spawn_blocking(move || pg::keep_days(&mut pg::connect(&days)?, now_ms(), keep))
-        .await?
-        .map_err(|e| e.0)?;
+    let days = db.clone();
+    tokio::task::spawn_blocking(move || pg::keep_days(&mut days.connect()?, now_ms(), keep)).await?.map_err(|e| e.0)?;
     for _ in 0..workers {
-        let (url, queue, shared) = (url.clone(), queue.clone(), shared.clone());
-        std::thread::spawn(move || work(&url, &queue, &shared));
+        let (db, queue, shared) = (db.clone(), queue.clone(), shared.clone());
+        std::thread::spawn(move || work(&db, &queue, &shared));
     }
     {
-        let (url, shared) = (url.clone(), shared.clone());
-        std::thread::spawn(move || listen(&url, &shared));
+        let (db, shared) = (db.clone(), shared.clone());
+        std::thread::spawn(move || listen(&db, &shared));
     }
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(3_600));
-        if let Err(e) = pg::connect(&url).and_then(|mut c| pg::keep_days(&mut c, now_ms(), keep)) {
+        if let Err(e) = db.connect().and_then(|mut c| pg::keep_days(&mut c, now_ms(), keep)) {
             log(&format!("the days were not made: {}", e.0));
         }
     });

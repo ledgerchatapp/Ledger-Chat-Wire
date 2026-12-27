@@ -10,7 +10,7 @@ Revisión interna; no sustituye a una externa.
 | F0 · ¿Se puede? | **En curso.** Hechas la 1, la 2 y la 6; la 3, en Chrome; de la 4, lo que se puede medir en un ordenador. Falta la 5 | `.github/workflows/wire-engine.yml` |
 | F1 · Formatos y especificación | **Hecha** (#925). Falta que alguien de fuera la lea | `docs/protocol/WIRE_SPEC.md` |
 | F2 · Núcleo y simulador | **Hecha** (#925). Un millón de mensajes simulados: pendiente de la pasada de la noche | `engine/crates/wire-core`, `engine/crates/wire-sim`, `.github/workflows/wire.yml` |
-| F3 · Servidor | **En curso.** Funciona sobre PostgreSQL y aguanta que maten a uno de dos. Faltan el despliegue, la copia y su restauración, y la carga con 1.000 y 10.000 dispositivos | `engine/crates/wire-server`, `engine/kill-a-server.sh` |
+| F3 · Servidor | **En curso.** Funciona sobre PostgreSQL y aguanta que maten a uno de dos. La puerta con la app, la conexión cifrada con la base y las órdenes del operador están escritas. Una copia se ha restaurado y comparado. Faltan desplegarlo, la carga con 1.000 y 10.000 dispositivos, y que los móviles sigan bien si se restaura una copia de ayer | `engine/crates/wire-server`, `engine/kill-a-server.sh`, `infra/wire/`, `test/unit/wire/token.test.ts` |
 | F4 en adelante | Sin empezar | |
 
 ### F0, tarea a tarea

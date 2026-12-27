@@ -30,12 +30,62 @@ fn id(r: &Row, i: usize) -> Stored<[u8; 32]> {
 
 /// Opens a connection and leaves the tables ready. Several servers can start at once.
 pub fn connect(url: &str) -> Stored<Client> {
-    let mut c = Client::connect(url, NoTls)?;
+    ready(Client::connect(url, NoTls)?)
+}
+fn ready(mut c: Client) -> Stored<Client> {
     let mut t = c.transaction()?;
     t.execute("SELECT pg_advisory_xact_lock(7739)", &[])?;
     t.batch_execute(include_str!("schema.sql"))?;
     t.commit()?;
     Ok(c)
+}
+
+/// Where the database of a server is, and who has signed the certificate that it must show.
+#[cfg(feature = "server")]
+#[derive(Clone)]
+pub struct Database {
+    url: String,
+    tls: Option<tokio_postgres_rustls::MakeRustlsConnect>,
+}
+#[cfg(feature = "server")]
+impl Database {
+    /// With the certificate of an authority, the connection is encrypted and only a database that shows one signed by it
+    /// will do. Without it, the address has to say `sslmode=disable`: nobody ends up in the clear by forgetting something.
+    pub fn new(url: String, authority: Option<&str>) -> Result<Self, String> {
+        use postgres::config::SslMode;
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let asked: postgres::Config = url.parse().map_err(|_| "the address of the database cannot be read")?;
+        let Some(pem) = authority else {
+            return match asked.get_ssl_mode() {
+                SslMode::Disable => Ok(Self { url, tls: None }),
+                _ => Err("without WIRE_DATABASE_CA the address of the database has to say sslmode=disable".into()),
+            };
+        };
+        if asked.get_ssl_mode() != SslMode::Require {
+            return Err("with WIRE_DATABASE_CA the address of the database has to say sslmode=require".into());
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            roots
+                .add(c.map_err(|_| "WIRE_DATABASE_CA is not a certificate")?)
+                .map_err(|_| "a certificate of no use")?;
+        }
+        if roots.is_empty() {
+            return Err("WIRE_DATABASE_CA has no certificate".into());
+        }
+        let how = rustls::ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|_| "no TLS 1.3")?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Self { url, tls: Some(tokio_postgres_rustls::MakeRustlsConnect::new(how)) })
+    }
+    pub fn connect(&self) -> Stored<Client> {
+        match &self.tls {
+            None => connect(&self.url),
+            Some(tls) => ready(Client::connect(&self.url, tls.clone())?),
+        }
+    }
 }
 
 /// Once a day at least: makes the days to come, and drops the ones that are over.
