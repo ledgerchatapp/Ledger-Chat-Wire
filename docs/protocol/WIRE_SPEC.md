@@ -72,7 +72,26 @@ Putting somebody out takes out all of their devices, writes their name among tho
 
 **Coming in with nobody there.** A device makes an external commit (RFC 9420 §12.4.3.2). It is accepted only for a device of an account that is already in, or with a ticket: an invitation signed by somebody who may invite, for this group and this generation, that is not over. An invitation can be for one person or for a link; the private key of a link travels after the `#` and the server never sees it. The ticket signs the device that uses it, so copying it from somebody else's commit is no use.
 
+**Waiting for somebody.** The owner can want somebody in who has no device here yet. Their device asks again after three seconds, after fifteen, and then less and less often; and at once when it sees them come into any group. After some three hours it lets it go and says so.
+
 **If the server let in somebody that the rules refuse,** each device that reads that commit stops in that group and says so. It does not follow it.
+
+### Groups that come from the old network
+
+People arrive here from XMTP one by one, on different days, each with the history that is in their browser. Nobody hands anybody a list: each conversation of before already has a name here, and each device works it out alone.
+
+| Before | Its name here |
+|---|---|
+| A private chat | The one that those two people have: `sha256("wire/dm/v1", …)`. Several with the same person become one |
+| A group | `sha256("wire/channel/v1", owner, sha256("wire/carried/v1", its 16 bytes))`, where the owner is the first of its super admins who is still in it |
+
+- The account of an XMTP inbox is the number of the address that made it (§3), which is nearly always the inbox itself.
+- **Only the owner can go on with a group,** because the name is made with their account. Two of their devices make the same one. For the others the old group is there to be read until then, and they are let in when they come, if they were in it. Whoever came once is not brought back.
+- Members may invite in these groups, as they could there.
+- The messages keep the name that they had: others answer to it by that name.
+- Nothing of the old history is told to the server. It lives in the encrypted database, and the old files are not touched.
+
+Our web server knows a channel of a community by its old name. Whoever has the history finds the group by it. Whoever joins later is told that name and who runs the community, and works out the new one; a group that somebody else makes for that purpose has another name, and is not taken for it (`lib/wire/carried.ts`).
 
 ## 5. The life of a message
 
@@ -160,10 +179,16 @@ The way in that a commit leaves for the next one has a key that only members can
 
 The network name in the statements ends with the version. A server or a device that reads something it does not know refuses it; it never passes over it. Moving a group to another suite is done with `ReInit` (RFC 9420 §11.2), which OpenMLS has since 0.10. **Not built yet:** it has to be tried before anybody moves here.
 
-## 11. Decided and not built
+## 11. On a device
+
+- **One engine for each account,** in a worker, whatever the windows. The first window that asks has it (Web Locks) and answers the others (BroadcastChannel). If it closes, another takes it; what was being asked is asked again, and with a name of its own a message is still one.
+- **The database** is SQLite with ChaCha20-Poly1305, whole, in the private files of the page. Its 32-byte key is random and is kept wrapped by a WebCrypto key that cannot be taken out of the browser. A copy of the files says nothing. Whoever can run code in the page, or has the unlocked device, can read what the app reads.
+- **If the browser threw away the key** and not the files, nobody can open them. The device starts again as a new one, and the person signs.
+- **Signing out** leaves the database and its key, as the files of XMTP were left. Otherwise each sign-in would use one of the ten devices.
+- **The program** is built from this repository by the image of the app, and its folder is the hash of what is inside.
+
+## 12. Decided and not built
 
 - **Typing, presence and call signals.** They must not use the message keys. A device keeps the keys of the last 64 messages it skipped: one of these, arriving live before a long backlog is read, would throw away the keys of the messages in the middle. They will use a key exported from the epoch (RFC 9420 §8.5), a random nonce and the signature of the device, and the server will pass them on without writing them down.
-- **The encrypted database in the browser**, and one engine for all the tabs.
-- **History of the old engine**, read by our own reader.
 - **The log of accounts**, open to everybody, so that a server that shows one chain to some and another to others is caught (`docs/security/NAME_TRANSPARENCY.md`).
 - **Proof of a reported message**, for moderation.
