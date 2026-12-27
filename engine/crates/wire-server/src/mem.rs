@@ -129,6 +129,9 @@ impl Tx for MemDb {
         self.welcomes.insert((device, number), Welcome { number, group, seq, welcome, tree });
         Ok(())
     }
+    fn has_welcome(&mut self, device: DeviceId, group: GroupId) -> Stored<bool> {
+        Ok(self.welcomes.range((device, 0)..=(device, u64::MAX)).any(|(_, w)| w.group == group))
+    }
     fn welcomes(&mut self, device: DeviceId, after: u64, limit: usize) -> Stored<Vec<Welcome>> {
         self.welcomes.retain(|(d, n), _| *d != device || *n > after);
         Ok(self.welcomes.range((device, 0)..=(device, u64::MAX)).take(limit).map(|(_, w)| w.clone()).collect())

@@ -68,6 +68,8 @@ pub trait Tx {
     fn gone(&mut self, group: GroupId) -> Stored<Vec<AccountId>>;
 
     fn add_welcome(&mut self, device: DeviceId, group: GroupId, seq: u64, welcome: &[u8], tree: &[u8]) -> Stored<()>;
+    /// Whether this device has a welcome to this group that it has not taken.
+    fn has_welcome(&mut self, device: DeviceId, group: GroupId) -> Stored<bool>;
     /// Drops the ones up to `after` and gives the next.
     fn welcomes(&mut self, device: DeviceId, after: u64, limit: usize) -> Stored<Vec<Welcome>>;
 }

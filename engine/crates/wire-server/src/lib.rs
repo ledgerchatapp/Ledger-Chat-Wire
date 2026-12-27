@@ -305,6 +305,9 @@ impl Service {
             revoked: &|_| false, // asked below, of the chains themselves
         })
         .map_err(|_| Refusal::AgainstPolicy)?;
+        if matches!(sender, Sender::NewMemberCommit) && tx.has_welcome(me.device, c.group)? {
+            return Err(Refusal::WelcomeWaiting.into());
+        }
         for m in &change.added {
             if tx.account_of(m.device)? != Some(m.account) {
                 return Err(Refusal::AgainstPolicy.into());
@@ -359,9 +362,17 @@ impl Service {
             }
         }
         for m in &change.added {
-            let from = row.last_seq - 1;
+            // Who comes back without having left keeps what was already theirs.
+            let seated = tx.seat(row.id, m.device)?.filter(|s| s.until.is_none_or(|u| u == row.last_seq));
+            let from = seated.map_or(row.last_seq - 1, |s| s.from);
             tx.put_seat(row.id, &Seat { device: m.device, account: m.account, from, until: None })?;
             tx.add_person(row.id, m.account)?;
+            // The person's other devices come in by themselves, once they know.
+            for d in Devices::from_chain(m.account, &tx.chain(m.account)?).map_err(malformed)?.active {
+                if !tx.seat(row.id, d)?.is_some_and(|s| s.until.is_none()) {
+                    notices.push((d, Push::Group(GroupHead { group: row.id, last_seq: row.last_seq })));
+                }
+            }
             if let Some(w) = welcome {
                 tx.add_welcome(m.device, row.id, row.last_seq, w, &row.tree)?;
                 notices.push((m.device, Push::Welcome));

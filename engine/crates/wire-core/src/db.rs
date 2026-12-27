@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS message(grp BLOB NOT NULL, id BLOB NOT NULL, device B
   body BLOB NOT NULL, PRIMARY KEY(grp, id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS message_order ON message(grp, seq);
 CREATE TABLE IF NOT EXISTS outbox(n INTEGER PRIMARY KEY AUTOINCREMENT, grp BLOB NOT NULL, id BLOB NOT NULL UNIQUE,
-  content BLOB NOT NULL, sealed BLOB);
+  content BLOB NOT NULL, sealed BLOB, epoch INTEGER);
 CREATE INDEX IF NOT EXISTS outbox_order ON outbox(grp, n);
 CREATE TABLE IF NOT EXISTS heard(grp BLOB NOT NULL, device BLOB NOT NULL, counter INTEGER NOT NULL, PRIMARY KEY(grp, device)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS trouble(n INTEGER PRIMARY KEY AUTOINCREMENT, grp BLOB NOT NULL, seq INTEGER NOT NULL, what TEXT NOT NULL);
@@ -205,5 +205,12 @@ pub(crate) fn gone_from(db: &Connection, g: GroupId) -> Res<BTreeSet<DeviceId>> 
 }
 pub(crate) fn gone(db: &Connection, g: GroupId, d: DeviceId) -> Res<()> {
     db.execute("INSERT INTO gone VALUES(?1, ?2) ON CONFLICT DO NOTHING", params![g.0, d.0])?;
+    Ok(())
+}
+
+/// Opens again, to be closed with today's keys, what was closed before `epoch` and is still here. Right only when it is
+/// certain that the server did not take it and will not: the log says so, or the server has.
+pub(crate) fn unseal(db: &Connection, g: GroupId, epoch: u64) -> Res<()> {
+    db.execute("UPDATE outbox SET sealed = NULL, epoch = NULL WHERE grp = ?1 AND epoch < ?2", params![g.0, epoch])?;
     Ok(())
 }

@@ -244,7 +244,7 @@ impl Tools {
         check_group(w.group, staged.group_context(), &all)?;
         self.live.insert(w.group, staged.into_group(&p).map_err(mls)?);
         db::put_group(db, w.group, State::Active, w.seq)?;
-        self.settle(db, w.group)
+        self.settle(db, w.group, true)
     }
 
     /// A commit with one change. `None` when there is nothing left to change.
@@ -377,7 +377,8 @@ impl Tools {
                     let g = Self::load(&mut self.live, &p, id)?;
                     g.set_aad(message.to_vec());
                     let s = bytes(&g.create_message(&p, &self.me, &content).map_err(mls)?)?;
-                    db.execute("UPDATE outbox SET sealed = ?1 WHERE n = ?2", params![s, n])?;
+                    let epoch = g.epoch().as_u64();
+                    db.execute("UPDATE outbox SET sealed = ?1, epoch = ?2 WHERE n = ?3", params![s, epoch, n])?;
                     s
                 }
             };
@@ -408,15 +409,14 @@ impl Tools {
         let g = Self::load(&mut self.live, &p, id)?;
         if let Some(m) = mine.as_ref().filter(|m| m.id == e.id) {
             g.merge_pending_commit(&p).map_err(mls)?;
-            if let Some(n) = m.intent {
-                let q = "DELETE FROM intent WHERE n = ?1 RETURNING what";
-                let what: Option<Vec<u8>> = db.query_row(q, [n], |r| r.get(0)).optional()?;
-                if let Some(Ok(Intent::TakeOut(s))) = what.map(|w| Intent::from_bytes(&w)) {
-                    db::gone(db, id, s.statement.device)?;
-                }
+            let q = "DELETE FROM intent WHERE n = ?1 RETURNING what";
+            let what: Option<Vec<u8>> = db.query_row(q, [m.intent], |r| r.get(0)).optional()?;
+            let what = what.and_then(|w| Intent::from_bytes(&w).ok());
+            if let Some(Intent::TakeOut(s)) = &what {
+                db::gone(db, id, s.statement.device)?;
             }
             db::drop_pending(db, id)?;
-            return self.settle(db, id);
+            return self.settle(db, id, !matches!(what, Some(Intent::Renew)));
         }
         let read = MlsMessageIn::tls_deserialize_exact_bytes(&e.bytes.0)
             .map_err(mls)
@@ -462,9 +462,12 @@ impl Tools {
         if evidence.id != e.id {
             return self.halt(db, id, e.seq, "a commit with another name inside");
         }
-        if let Err(why) = change {
-            return self.halt(db, id, e.seq, &format!("a change that the rules of the group do not allow: {why}"));
-        }
+        let only_keys = match change {
+            Ok(c) => c.is_only_keys(),
+            Err(why) => {
+                return self.halt(db, id, e.seq, &format!("a change that the rules of the group do not allow: {why}"))
+            }
+        };
         if mine.is_some() {
             g.clear_pending_commit(p.storage()).map_err(Error::Db)?;
             db::drop_pending(db, id)?;
@@ -479,14 +482,19 @@ impl Tools {
             db::revoke(db, s)?;
             db::gone(db, id, s.statement.device)?;
         }
-        self.settle(db, id)
+        self.settle(db, id, !only_keys)
     }
 
     /// After any change: the rules are kept where the app reads them, and if a device is in the group that its account
     /// has taken out, this one wants it gone. It is looked at here, and not when the news comes, because the news may
     /// come before the group.
-    pub fn settle(&mut self, db: &Connection, id: GroupId) -> Res<()> {
+    ///
+    /// `people_changed`: what was closed before and has not come in the log never will. The server refuses it from this
+    /// commit on, and everything it took earlier is behind this point of the log.
+    pub fn settle(&mut self, db: &Connection, id: GroupId, people_changed: bool) -> Res<()> {
         let policy = self.policy(db, id)?;
+        let (epoch, _) = self.fingerprint(db, id)?;
+        db::unseal(db, id, if people_changed { epoch } else { epoch.saturating_sub(PAST_EPOCHS as u64) })?;
         db.execute("UPDATE grp SET policy = ?1 WHERE id = ?2", params![policy.to_bytes(), id.0])?;
         let papers = db::revocations(db)?;
         for m in self.members(db, id)? {
@@ -591,7 +599,7 @@ impl Tools {
         db::trouble(db, id, seq, why)?;
         db::drop_pending(db, id)?;
         self.forget(db, id)?;
-        db.execute("UPDATE outbox SET sealed = NULL WHERE grp = ?1", [&id.0])?;
+        db::unseal(db, id, i64::MAX as u64)?;
         db::put_group(db, id, State::Wanted, 0)
     }
     fn halt(&mut self, db: &Connection, id: GroupId, seq: u64, why: &str) -> Res<()> {

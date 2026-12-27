@@ -6,7 +6,7 @@ use ed25519_dalek::SigningKey;
 use openmls_rust_crypto::RustCrypto;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
-use wire_policy::{GroupPolicy, Kind, Member};
+use wire_policy::{Deny, GroupPolicy, Kind, Member};
 use wire_types::*;
 
 const KEY_PACKAGES_KEPT: u32 = 10;
@@ -409,6 +409,14 @@ impl Engine {
                 made.unwrap_or(KeyPackages { one_use: List::default(), last_resort: None }),
             )));
         }
+        // Before looking at welcomes: whether this device is already in decides what they mean.
+        for state in [State::Opening, State::Joining] {
+            for g in db::groups_in(clean(&self.db)?, state)? {
+                if let Some(r) = self.waiting(g)? {
+                    return Ok(Some(r));
+                }
+            }
+        }
         if self.ask.welcomes.now {
             self.ask.welcomes.asked();
             return Ok(Some(Request::FetchWelcomes(self.welcome_number()?)));
@@ -420,13 +428,6 @@ impl Engine {
         if let Some((a, w)) = self.ask.chains.iter_mut().next() {
             w.asked();
             return Ok(Some(Request::GetChain(*a)));
-        }
-        for state in [State::Opening, State::Joining] {
-            for g in db::groups_in(clean(&self.db)?, state)? {
-                if let Some(r) = self.waiting(g)? {
-                    return Ok(Some(r));
-                }
-            }
         }
         if let Some(g) = db::groups_in(clean(&self.db)?, State::Wanted)?.first() {
             return Ok(Some(Request::GetJoinInfo(*g)));
@@ -605,11 +606,12 @@ impl Engine {
 
     fn welcomes(&mut self, all: &[Welcome]) -> Res<()> {
         for w in all {
-            let known =
-                db::group(clean(&self.db)?, w.group)?.is_some_and(|r| r.state == State::Active && r.cursor >= w.seq);
+            // While its own commit to come in is on the way, nobody knows yet whether it is in the log. If it is, this
+            // welcome is for a place that it already left.
+            let known = db::group(clean(&self.db)?, w.group)?
+                .is_some_and(|r| r.state == State::Joining || (r.state == State::Active && r.cursor >= w.seq));
             let came_in = known
                 || match self.step(|db, t| {
-                    db::drop_pending(db, w.group)?;
                     t.welcomed(db, w)?;
                     db::set_meta(db, "welcome", &w.number.to_bytes())
                 }) {
@@ -657,14 +659,7 @@ impl Engine {
             for s in &papers {
                 db::revoke(db, s)?;
             }
-            for g in db::groups_in(db, State::Active)? {
-                for m in t.members(db, g)? {
-                    if let Some(s) = papers.iter().find(|s| s.statement.device == m.device && m.account == a) {
-                        want(db, g, &Intent::TakeOut((*s).clone()), 0)?;
-                    }
-                }
-            }
-            Ok(())
+            db::groups_in(db, State::Active)?.into_iter().try_for_each(|g| t.settle(db, g, false))
         })?;
         settle(&mut self.ask.chains, &a);
         self.signed_out |= mine;
@@ -694,8 +689,12 @@ impl Engine {
     fn come_in(&mut self, i: &JoinInfo) -> Res<()> {
         match self.step(|db, t| t.come_in(db, i)) {
             Err(e @ Error::Db(_)) => Err(e),
-            Err(_) => self.step(|db, _| {
-                db::trouble(db, i.group, 0, "a group that is not what it says")?;
+            Err(Error::Rule(Deny::Banned)) => self.step(|db, _| {
+                db::trouble(db, i.group, 0, "this device was not let in")?;
+                db::put_group(db, i.group, State::Out, 0)
+            }),
+            Err(why) => self.step(|db, _| {
+                db::trouble(db, i.group, 0, &format!("a group that is not what it says: {why}"))?;
                 db::put_group(db, i.group, State::Halted, 0)
             }),
             Ok(()) => Ok(()),
@@ -708,17 +707,19 @@ impl Engine {
             return Ok(()); // a welcome, or somebody else's commit, came first
         }
         if row.state == State::Joining {
+            if *r == Response::Refused(Refusal::WelcomeWaiting) {
+                self.ask.welcomes.raise();
+            }
             return self.step(|db, t| {
                 db::drop_pending(db, g)?;
                 match r {
                     Response::Accepted(a) => {
-                        db.execute("UPDATE outbox SET sealed = NULL WHERE grp = ?1", [&g.0])?;
                         db.execute("DELETE FROM heard WHERE grp = ?1", [&g.0])?;
                         db::put_group(db, g, State::Active, a.seq)?;
                         db.execute("UPDATE grp SET ticket = NULL WHERE id = ?1", [&g.0])?;
-                        t.settle(db, g)
+                        t.settle(db, g, true)
                     }
-                    Response::Refused(Refusal::EpochMoved) => {
+                    Response::Refused(Refusal::EpochMoved | Refusal::WelcomeWaiting) => {
                         t.forget(db, g)?;
                         db::put_group(db, g, State::Wanted, 0)
                     }
@@ -789,11 +790,8 @@ impl Engine {
                 db.execute("DELETE FROM outbox WHERE id = ?1", [&m.id])?;
             }
             match (&r.stopped, p.messages.0.get(r.seqs.0.len())) {
-                // Somebody came or went. These were not taken and never will be: they are closed again for who is there now.
-                (Some(Refusal::EpochTooOld), _) => {
-                    db.execute("UPDATE outbox SET sealed = NULL WHERE grp = ?1", [&p.group.0])?;
-                }
-                (Some(Refusal::Busy | Refusal::TooMany) | None, _) | (_, None) => {}
+                // Somebody came or went. The log says who, and then these are closed again for whoever is there.
+                (Some(Refusal::EpochTooOld | Refusal::Busy | Refusal::TooMany) | None, _) | (_, None) => {}
                 (Some(_), Some(m)) => {
                     db.execute("DELETE FROM outbox WHERE id = ?1", [&m.id])?;
                     db::trouble(db, p.group, 0, "a message that the server refused")?;

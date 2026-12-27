@@ -132,6 +132,8 @@ wire_enum! {
         7 => AgainstPolicy,
         8 => Busy,
         9 => TooMany,
+        /// Somebody already let this device in, and its welcome is here. Coming in by itself now would skip what was said since.
+        10 => WelcomeWaiting,
     }
 }
 wire_enum! {
