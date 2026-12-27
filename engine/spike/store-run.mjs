@@ -12,8 +12,8 @@ import { serve } from './serve.mjs';
 
 const here = import.meta.dirname, engine = path.resolve(here, '..');
 if (process.argv[2] === 'build') {
-  execFileSync('cargo', ['build', '--release', '--locked', '--target', 'wasm32-unknown-unknown', '-p', 'wire-store-spike-wasm'], { cwd: engine, stdio: 'inherit' });
-  execFileSync('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', path.join(here, 'pkg-store'), path.join(engine, 'target/wasm32-unknown-unknown/release/wire_store_spike_wasm.wasm')], { stdio: 'inherit' });
+  execFileSync('cargo', ['build', '--profile', 'spike', '--locked', '--target', 'wasm32-unknown-unknown', '-p', 'wire-store-spike-wasm'], { cwd: engine, stdio: 'inherit' });
+  execFileSync('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', path.join(here, 'pkg-store'), path.join(engine, 'target/wasm32-unknown-unknown/spike/wire_store_spike_wasm.wasm')], { stdio: 'inherit' });
   process.exit(0);
 }
 const raw = readFileSync(path.join(here, 'pkg-store/wire_store_spike_wasm_bg.wasm'));

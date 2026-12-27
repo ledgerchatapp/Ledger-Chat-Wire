@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><title>Engine laboratory</title>
+<script type="module">
+  const worker = new Worker('./worker.js', { type: 'module' });
+  window.result = new Promise((done) => {
+    worker.onmessage = (e) => done(e.data);
+    worker.onerror = (e) => done({ error: e.message || 'the worker did not start' });
+  });
+</script>

@@ -1,0 +1,833 @@
+use crate::content::{Content, KIND_LEAVE, MAX_BODY};
+use crate::db::{self, State};
+use crate::group::{has_readers, want, Intent, Live, Me, Random, Tools};
+use crate::{Error, Res};
+use ed25519_dalek::SigningKey;
+use openmls_rust_crypto::RustCrypto;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeMap;
+use wire_policy::{Deny, GroupPolicy, Kind, Member};
+use wire_types::*;
+
+const KEY_PACKAGES_KEPT: u32 = 10;
+const KEY_PACKAGES_MADE: usize = 20;
+/// A contact who is not here yet is looked for again after this long. They can also come in by themselves.
+const LOOK_AGAIN_MS: u64 = 60_000;
+const RENEW_MS: u64 = 7 * 86_400_000;
+const TRIES: u8 = 3;
+
+/// A device before its account has vouched for it.
+pub struct Setup {
+    db: Connection,
+    key: SigningKey,
+    random: Random,
+}
+impl Setup {
+    /// The key of this device is made the first time and stays in its database.
+    pub fn open(mut db: Connection, mut random: impl FnMut(&mut [u8]) + Send + 'static) -> Res<Self> {
+        db::prepare(&mut db)?;
+        let key = match db::get_meta(&db, "key")?.and_then(|k| <[u8; 32]>::try_from(k).ok()) {
+            Some(k) => SigningKey::from_bytes(&k),
+            None => {
+                let mut k = [0; 32];
+                random(&mut k);
+                db::set_meta(&db, "key", &k)?;
+                SigningKey::from_bytes(&k)
+            }
+        };
+        Ok(Self { db, key, random: Box::new(random) })
+    }
+    pub fn device(&self) -> DeviceId {
+        DeviceId(self.key.verifying_key().to_bytes())
+    }
+    /// What the account has to sign to let this device in, after everything it has said before.
+    pub fn statement(
+        &self,
+        address: Address,
+        chain: &[SignedStatement],
+        now_ms: u64,
+    ) -> Result<Statement, IdentityError> {
+        let known = Devices::from_chain(AccountId::of(&address), chain)?;
+        let (device, issued_at) = (self.device(), now_ms / 1000);
+        Ok(Statement { admit: true, address, device, number: known.count + 1, issued_at, previous: known.head })
+    }
+    /// The whole chain of the account, with this device in it.
+    pub fn admit(self, chain: &[SignedStatement]) -> Res<Engine> {
+        let account = chain.first().ok_or(Error::No("an empty chain"))?.account();
+        let devices = Devices::from_chain(account, chain).map_err(|_| Error::No("a chain that does not hold"))?;
+        if !devices.active.contains(&self.device()) {
+            return Err(Error::No("the account did not let this device in"));
+        }
+        db::set_meta(&self.db, "chain", &List::<_, MAX_CHAIN>(chain.to_vec()).to_bytes())?;
+        self.start()?.ok_or(Error::No("the account did not let this device in"))
+    }
+    /// A device that was let in before.
+    pub fn start(self) -> Res<Option<Engine>> {
+        let Some(chain) = db::get_meta(&self.db, "chain")? else { return Ok(None) };
+        let chain = Chain::from_bytes(&chain).map_err(|_| Error::No("a chain that cannot be read"))?.0;
+        let device = self.device();
+        let Some(admission) = chain.iter().find(|s| s.statement.admit && s.statement.device == device).cloned() else {
+            return Ok(None);
+        };
+        let me = Me { key: self.key, member: Member { account: admission.account(), device }, admission };
+        let tools =
+            Tools { crypto: RustCrypto::default(), me, live: Live::new(), known: BTreeMap::new(), random: self.random };
+        let mut e = Engine {
+            db: self.db,
+            tools,
+            chain,
+            ask: Ask::default(),
+            heads: BTreeMap::new(),
+            strikes: BTreeMap::new(),
+            claim: None,
+            signed_out: false,
+        };
+        e.connected();
+        Ok(Some(e))
+    }
+}
+
+/// Something to ask for. If news of it comes while the question is on its way, the answer may be from before the news:
+/// then it is asked once more. Without this, a message can wait until somebody writes again.
+#[derive(Default)]
+struct Want {
+    now: bool,
+    again: bool,
+}
+impl Want {
+    fn raise(&mut self) {
+        (self.now, self.again) = (true, true);
+    }
+    fn asked(&mut self) {
+        self.again = false;
+    }
+    fn answered(&mut self) {
+        self.now = std::mem::take(&mut self.again);
+    }
+}
+
+/// What has to be asked again after every connection.
+#[derive(Default)]
+struct Ask {
+    register: bool,
+    key_packages: bool,
+    welcomes: Want,
+    groups: Want,
+    chains: BTreeMap<AccountId, Want>,
+    behind: BTreeMap<GroupId, Want>,
+}
+impl Ask {
+    fn chain(&mut self, a: AccountId) {
+        self.chains.entry(a).or_default().raise();
+    }
+    fn behind(&mut self, g: GroupId) {
+        self.behind.entry(g).or_default().raise();
+    }
+}
+/// The question was answered. It goes, unless there was news meanwhile.
+fn settle<K: Ord>(all: &mut BTreeMap<K, Want>, k: &K) {
+    if let Some(w) = all.get_mut(k) {
+        w.answered();
+        if !w.now {
+            all.remove(k);
+        }
+    }
+}
+
+pub struct Engine {
+    db: Connection,
+    tools: Tools,
+    chain: Vec<SignedStatement>,
+    ask: Ask,
+    heads: BTreeMap<GroupId, u64>,
+    strikes: BTreeMap<(GroupId, u64), u8>,
+    /// The change that the key packages on their way are for.
+    claim: Option<(GroupId, i64, AccountId)>,
+    signed_out: bool,
+}
+
+/// A message as the app shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub id: MessageId,
+    pub device: DeviceId,
+    pub account: AccountId,
+    /// Its place in the group. Without one it is still here, waiting to go.
+    pub seq: Option<u64>,
+    pub sent_at: u64,
+    pub accepted_at: Option<u64>,
+    pub kind: u16,
+    pub body: Vec<u8>,
+    /// It was refused for good. It stays in sight so that the person decides.
+    pub failed: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chat {
+    pub group: GroupId,
+    pub state: State,
+    pub cursor: u64,
+    pub policy: Option<GroupPolicy>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trouble {
+    pub group: GroupId,
+    pub seq: u64,
+    pub what: String,
+}
+
+/// The database with nothing half done in it. A step can fail so badly that not even undoing it was possible, and what
+/// it left would be read as if it were true.
+fn clean(db: &Connection) -> Res<&Connection> {
+    if !db.is_autocommit() {
+        db.execute_batch("ROLLBACK")?;
+    }
+    Ok(db)
+}
+
+impl Engine {
+    /// All of it is kept, or nothing is. After an error the groups are read again from the database, because what is in
+    /// memory may be ahead of it.
+    fn step<T>(&mut self, f: impl FnOnce(&Connection, &mut Tools) -> Res<T>) -> Res<T> {
+        let tx = clean(&self.db)?.unchecked_transaction()?;
+        let done = f(&self.db, &mut self.tools).and_then(|v| tx.commit().map(|()| v).map_err(Error::Db));
+        if done.is_err() {
+            self.tools.live.clear();
+        }
+        done
+    }
+
+    pub fn me(&self) -> Member {
+        self.tools.me.member
+    }
+    pub fn device_key(&self) -> &SigningKey {
+        &self.tools.me.key
+    }
+    /// The account took this device out: it no longer sends or receives.
+    pub fn is_signed_out(&self) -> bool {
+        self.signed_out
+    }
+    /// The database itself, for whoever has to watch over it.
+    pub fn disk(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+    /// Gives the database back, to open it again.
+    pub fn close(self) -> Connection {
+        self.db
+    }
+
+    /// Call it on every new connection: what happened meanwhile has to be asked for.
+    pub fn connected(&mut self) {
+        let chains = std::mem::take(&mut self.ask.chains);
+        self.ask = Ask { register: true, key_packages: true, chains, ..Ask::default() };
+        self.ask.welcomes.raise();
+        self.ask.groups.raise();
+        self.claim = None;
+    }
+    /// What the server says without being asked.
+    pub fn heard(&mut self, p: &Push) -> Res<()> {
+        match p {
+            Push::Welcome => self.ask.welcomes.raise(),
+            Push::Account(a) => self.ask.chain(*a),
+            Push::Group(h) => {
+                self.saw(h);
+                if db::group(clean(&self.db)?, h.group)?.is_none() {
+                    self.ask.groups.raise();
+                }
+            }
+        }
+        Ok(())
+    }
+    fn saw(&mut self, h: &GroupHead) {
+        let known = self.heads.entry(h.group).or_default();
+        if h.last_seq > *known {
+            *known = h.last_seq;
+            if let Some(w) = self.ask.behind.get_mut(&h.group) {
+                w.again = true;
+            }
+        }
+    }
+
+    // ---- What the person does -------------------------------------------------------------------------------------
+
+    /// Opens the private chat with somebody, or gives the one there is.
+    pub fn open_dm(&mut self, with: AccountId) -> Res<GroupId> {
+        let me = self.me().account;
+        if with == me {
+            return Err(Error::No("a private chat with oneself"));
+        }
+        let id = GroupId::dm(me, with);
+        self.open(id, &GroupPolicy::dm(me, with), &[with, me])
+    }
+    /// The group of one's own devices.
+    pub fn open_own(&mut self) -> Res<GroupId> {
+        let me = self.me().account;
+        self.open(GroupId::own_devices(me), &GroupPolicy::own_devices(me), &[me])
+    }
+    pub fn open_channel(&mut self) -> Res<GroupId> {
+        let me = self.me().account;
+        let policy = GroupPolicy::channel(me, self.tools.random());
+        self.open(policy.group_id()?, &policy, &[me])
+    }
+    fn open(&mut self, id: GroupId, policy: &GroupPolicy, people: &[AccountId]) -> Res<GroupId> {
+        self.step(|db, t| {
+            if db::group(db, id)?.is_some() {
+                return Ok(id);
+            }
+            t.open(db, policy)?;
+            people.iter().try_for_each(|a| want(db, id, &Intent::Add(*a), 0))?;
+            Ok(id)
+        })
+    }
+
+    pub fn send(&mut self, group: GroupId, kind: u16, body: &[u8], now_ms: u64) -> Res<MessageId> {
+        if body.len() > MAX_BODY {
+            return Err(Error::No("a message this long"));
+        }
+        self.step(|db, t| {
+            let row = db::group(db, group)?.filter(|r| !matches!(r.state, State::Out | State::Halted)).ok_or(Error::No("writing where one is not"))?;
+            let id: MessageId = t.random();
+            let q = "UPDATE grp SET counter = counter + 1 WHERE id = ?1 RETURNING counter";
+            let counter: u64 = db.query_row(q, [&row.id.0], |r| r.get(0))?;
+            let c = Content { id, counter, sent_at: now_ms, kind, body: Blob(body.to_vec()) };
+            db.execute("INSERT INTO outbox(grp, id, content) VALUES(?1, ?2, ?3)", params![group.0, id, c.padded()])?;
+            let q = "INSERT INTO message(grp, id, device, account, counter, sent_at, kind, body) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+            let me = t.me.member;
+            db.execute(q, params![group.0, id, me.device.0, me.account.0, counter, now_ms, kind, body])?;
+            Ok(id)
+        })
+    }
+
+    pub fn put_out(&mut self, group: GroupId, who: AccountId) -> Res<()> {
+        self.step(|db, _| want(db, group, &Intent::PutOut(who), 0))
+    }
+    pub fn add(&mut self, group: GroupId, who: AccountId) -> Res<()> {
+        self.step(|db, _| want(db, group, &Intent::Add(who), 0))
+    }
+    pub fn change_rules(&mut self, group: GroupId, change: impl FnOnce(&mut GroupPolicy)) -> Res<()> {
+        self.step(|db, t| {
+            let mut p = t.policy(db, group)?;
+            change(&mut p);
+            want(db, group, &Intent::SetRules(p), 0)
+        })
+    }
+    /// Asks the others to take this person out.
+    pub fn leave(&mut self, group: GroupId, now_ms: u64) -> Res<()> {
+        let l = Leave::new(&self.tools.me.key, group);
+        self.send(group, KIND_LEAVE, &l.to_bytes(), now_ms).map(|_| ())
+    }
+    pub fn invite(&mut self, group: GroupId, audience: Audience, expires_at: u64) -> Res<Invitation> {
+        let p = self.step(|db, t| t.policy(db, group))?;
+        Ok(Invitation::new(&self.tools.me.key, group, audience, p.generation, expires_at))
+    }
+    /// Comes into a channel with an invitation, whether or not anybody is there.
+    pub fn accept(&mut self, t: &Ticket) -> Res<()> {
+        let id = t.invitation.group;
+        self.step(|db, _| {
+            if db::group(db, id)?.is_some_and(|r| r.state != State::Out) {
+                return Ok(());
+            }
+            db::put_group(db, id, State::Wanted, 0)?;
+            db.execute("UPDATE grp SET ticket = ?1 WHERE id = ?2", params![t.to_bytes(), id.0])?;
+            Ok(())
+        })
+    }
+
+    // ---- What the app reads ---------------------------------------------------------------------------------------
+
+    pub fn chats(&self) -> Res<Vec<Chat>> {
+        let mut q = clean(&self.db)?.prepare_cached("SELECT id, policy FROM grp ORDER BY id")?;
+        let rows: Vec<([u8; 32], Option<Vec<u8>>)> =
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut out = Vec::new();
+        for (id, policy) in rows {
+            let Some(r) = db::group(clean(&self.db)?, GroupId(id))? else { continue };
+            let policy = policy.and_then(|p| GroupPolicy::from_bytes(&p).ok());
+            out.push(Chat { group: r.id, state: r.state, cursor: r.cursor, policy });
+        }
+        Ok(out)
+    }
+    /// In the order of the group, and at the end what has not gone yet. `before` pages back.
+    pub fn messages(&self, group: GroupId, before: Option<u64>, limit: usize) -> Res<Vec<Message>> {
+        let q = "SELECT id, device, account, seq, sent_at, accepted_at, kind, body,
+                   seq IS NULL AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.id = m.id)
+                 FROM message m WHERE grp = ?1 AND kind <> 65534 AND (?2 IS NULL OR seq < ?2)
+                 ORDER BY seq IS NOT NULL, seq DESC, counter DESC LIMIT ?3";
+        let row = |r: &rusqlite::Row<'_>| {
+            let (device, account) = (DeviceId(r.get(1)?), AccountId(r.get(2)?));
+            Ok(Message {
+                id: r.get(0)?,
+                device,
+                account,
+                seq: r.get(3)?,
+                sent_at: r.get(4)?,
+                accepted_at: r.get(5)?,
+                kind: r.get(6)?,
+                body: r.get(7)?,
+                failed: r.get(8)?,
+            })
+        };
+        let mut all: Vec<Message> = clean(&self.db)?
+            .prepare_cached(q)?
+            .query_map(params![group.0, before, limit as i64], row)?
+            .collect::<Result<_, _>>()?;
+        all.reverse();
+        Ok(all)
+    }
+    /// What did not go as it should, to show it or to report it. No text, no names.
+    pub fn troubles(&self) -> Res<Vec<Trouble>> {
+        let mut q = clean(&self.db)?.prepare_cached("SELECT grp, seq, what FROM trouble ORDER BY n")?;
+        let all = q.query_map([], |r| Ok(Trouble { group: GroupId(r.get(0)?), seq: r.get(1)?, what: r.get(2)? }))?;
+        Ok(all.collect::<Result<_, _>>()?)
+    }
+    pub fn members(&mut self, group: GroupId) -> Res<Vec<Member>> {
+        self.step(|db, t| t.members(db, group))
+    }
+    /// The epoch of a group and a value that only those in the same state share. Two people can compare it.
+    pub fn fingerprint(&mut self, group: GroupId) -> Res<(u64, Vec<u8>)> {
+        self.step(|db, t| t.fingerprint(db, group))
+    }
+    pub fn is_idle(&self) -> Res<bool> {
+        let busy: bool =
+            self.db
+                .query_row("SELECT EXISTS(SELECT 1 FROM outbox) OR EXISTS(SELECT 1 FROM pending)", [], |r| r.get(0))?;
+        Ok(!busy)
+    }
+
+    // ---- What it says to the server -------------------------------------------------------------------------------
+
+    /// What to ask now, or nothing. Until [`Self::handle`] takes the answer, it says the same.
+    pub fn next_request(&mut self, now_ms: u64) -> Res<Option<Request>> {
+        if self.signed_out {
+            return Ok(None);
+        }
+        if self.ask.register {
+            return Ok(Some(Request::Register(Register { chain: List(self.chain.clone()) })));
+        }
+        if self.ask.key_packages {
+            let made = db::get_meta(clean(&self.db)?, "key_packages")?.and_then(|k| KeyPackages::from_bytes(&k).ok());
+            return Ok(Some(Request::AddKeyPackages(
+                made.unwrap_or(KeyPackages { one_use: List::default(), last_resort: None }),
+            )));
+        }
+        // Before looking at welcomes: whether this device is already in decides what they mean.
+        for state in [State::Opening, State::Joining] {
+            for g in db::groups_in(clean(&self.db)?, state)? {
+                if let Some(r) = self.waiting(g)? {
+                    return Ok(Some(r));
+                }
+            }
+        }
+        if self.ask.welcomes.now {
+            self.ask.welcomes.asked();
+            return Ok(Some(Request::FetchWelcomes(self.welcome_number()?)));
+        }
+        if self.ask.groups.now {
+            self.ask.groups.asked();
+            return Ok(Some(Request::ListGroups));
+        }
+        if let Some((a, w)) = self.ask.chains.iter_mut().next() {
+            w.asked();
+            return Ok(Some(Request::GetChain(*a)));
+        }
+        if let Some(g) = db::groups_in(clean(&self.db)?, State::Wanted)?.first() {
+            return Ok(Some(Request::GetJoinInfo(*g)));
+        }
+        let active = db::groups_in(clean(&self.db)?, State::Active)?;
+        for g in &active {
+            let cursor = db::group(clean(&self.db)?, *g)?.map_or(0, |r| r.cursor);
+            if self.ask.behind.contains_key(g) || self.heads.get(g).is_some_and(|h| *h > cursor) {
+                self.ask.behind.entry(*g).or_default().asked();
+                return Ok(Some(Request::Fetch(Fetch { group: *g, after: cursor })));
+            }
+        }
+        for g in &active {
+            if let Some(r) = self.waiting(*g)? {
+                return Ok(Some(r));
+            }
+        }
+        for g in &active {
+            if let Some(r) = self.next_change(*g, now_ms)? {
+                return Ok(Some(r));
+            }
+            if let Some(r) = self.next_messages(*g)? {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+
+    fn welcome_number(&self) -> Res<u64> {
+        let n = db::get_meta(clean(&self.db)?, "welcome")?.and_then(|n| u64::from_bytes(&n).ok());
+        Ok(n.unwrap_or(0))
+    }
+    fn waiting(&self, g: GroupId) -> Res<Option<Request>> {
+        Ok(db::pending(clean(&self.db)?, g)?.and_then(|p| Request::from_bytes(&p.request).ok()))
+    }
+
+    fn next_change(&mut self, g: GroupId, now_ms: u64) -> Res<Option<Request>> {
+        loop {
+            let q = "SELECT n, what FROM intent WHERE grp = ?1 AND retry_at <= ?2 ORDER BY n LIMIT 1";
+            let next: Option<(i64, Vec<u8>)> =
+                clean(&self.db)?.query_row(q, params![g.0, now_ms], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let Some((n, what)) = next else { return Ok(None) };
+            let what = Intent::from_bytes(&what).map_err(|_| Error::No("a change that cannot be read"))?;
+            if let Intent::Add(a) = what {
+                self.claim = Some((g, n, a));
+                return Ok(Some(Request::ClaimKeyPackages(a)));
+            }
+            self.make_commit(g, n, &what, &[], now_ms)?;
+            if let Some(r) = self.waiting(g)? {
+                return Ok(Some(r));
+            }
+        }
+    }
+    /// Turns a change into a commit, or drops it when there is nothing left to do.
+    fn make_commit(
+        &mut self,
+        g: GroupId,
+        n: i64,
+        what: &Intent,
+        offered: &[ClaimedKeyPackage],
+        now_ms: u64,
+    ) -> Res<()> {
+        self.step(|db, t| {
+            let done = match t.commit(db, g, n, what, offered, now_ms) {
+                Err(e @ Error::Db(_)) => return Err(e),
+                // It cannot be done as it is. Later perhaps: the rest does not wait for it.
+                Err(_) => return Err(Error::No("later")),
+                Ok(made) => made.is_none(),
+            };
+            if done {
+                db.execute("DELETE FROM intent WHERE n = ?1", [n])?;
+            }
+            Ok(())
+        })
+        .or_else(|e| match e {
+            Error::No("later") => self.later(n, now_ms),
+            e => Err(e),
+        })
+    }
+    /// Tries a change again in a while, and in the end lets it go.
+    fn later(&mut self, n: i64, now_ms: u64) -> Res<()> {
+        self.step(|db, _| {
+            db.execute(
+                "UPDATE intent SET tries = tries + 1, retry_at = ?2 + ?3 * (tries + 1) WHERE n = ?1",
+                params![n, now_ms, LOOK_AGAIN_MS],
+            )?;
+            let q = "DELETE FROM intent WHERE n = ?1 AND tries > 20 RETURNING grp";
+            let gone: Option<[u8; 32]> = db.query_row(q, [n], |r| r.get(0)).optional()?;
+            gone.map_or(Ok(()), |g| db::trouble(db, GroupId(g), 0, "a change that could not be made"))
+        })
+    }
+
+    fn next_messages(&mut self, g: GroupId) -> Res<Option<Request>> {
+        let any: bool =
+            clean(&self.db)?.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE grp = ?1)", [&g.0], |r| r.get(0))?;
+        if !any {
+            return Ok(None);
+        }
+        let sealed = self.step(|db, t| {
+            let (policy, all) = (t.policy(db, g)?, t.members(db, g)?);
+            // Nobody on the other side yet. It waits here, and is seen waiting.
+            if has_readers(&policy, &t.me.member, &all) {
+                t.seal(db, g)
+            } else {
+                Ok(Vec::new())
+            }
+        })?;
+        if sealed.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Request::Publish(Publish { group: g, messages: List(sealed) })))
+    }
+
+    // ---- What the server answers ----------------------------------------------------------------------------------
+
+    /// Takes the answer to a request that came from [`Self::next_request`]. After an error, ask again.
+    pub fn handle(&mut self, asked: &Request, answer: Response, now_ms: u64) -> Res<()> {
+        match (asked, answer) {
+            (_, Response::Refused(Refusal::Busy | Refusal::TooMany)) => Ok(()),
+            (Request::Register(_), Response::Done) => {
+                self.ask.register = false;
+                Ok(())
+            }
+            (_, Response::Refused(Refusal::NotAllowed)) => {
+                self.signed_out = true;
+                Ok(())
+            }
+            (Request::AddKeyPackages(_), Response::KeyPackageCount(n)) => self.key_packages_kept(n, now_ms),
+            (Request::AddKeyPackages(_), _) => {
+                self.ask.key_packages = false;
+                self.step(|db, _| db::drop_meta(db, "key_packages"))
+            }
+            (Request::FetchWelcomes(_), Response::Welcomes(all)) => self.welcomes(&all.0),
+            (Request::ListGroups, Response::Groups(all)) => self.groups(&all.0),
+            (Request::GetChain(a), Response::Chain(c)) => self.chain_of(*a, &c.0),
+            (Request::GetChain(a), _) => {
+                settle(&mut self.ask.chains, a);
+                Ok(())
+            }
+            (Request::CreateGroup(c), r) => self.opened(c.group, &r),
+            (Request::GetJoinInfo(_), Response::JoinInfo(i)) => self.come_in(&i),
+            (Request::GetJoinInfo(g), _) => self.step(|db, _| {
+                db::trouble(db, *g, 0, "a group that is not there")?;
+                db::put_group(db, *g, State::Out, 0)
+            }),
+            (Request::Commit(c), r) => self.committed(c.group, &r, now_ms),
+            (Request::ClaimKeyPackages(a), r) => self.claimed(*a, r, now_ms),
+            (Request::Fetch(f), Response::Entries(e)) => self.entries(f, &e, now_ms),
+            (Request::Fetch(f), _) => {
+                self.heads.remove(&f.group);
+                self.ask.behind.remove(&f.group);
+                self.step(|db, _| db::put_group(db, f.group, State::Out, f.after))
+            }
+            (Request::Publish(p), Response::Published(r)) => self.published(p, &r),
+            (Request::Publish(p), _) => {
+                self.ask.behind(p.group);
+                Ok(())
+            }
+            _ => Err(Error::No("an answer to something else")),
+        }
+    }
+
+    fn key_packages_kept(&mut self, n: u32, now_ms: u64) -> Res<()> {
+        let first = db::get_meta(clean(&self.db)?, "last_resort")?.is_none();
+        let few = n < KEY_PACKAGES_KEPT;
+        self.step(|db, t| {
+            db::drop_meta(db, "key_packages")?;
+            if few || first {
+                // Kept until the server says that it has them: they are not made twice.
+                let made = t.key_packages(db, now_ms, if few { KEY_PACKAGES_MADE } else { 0 }, first)?;
+                db::set_meta(db, "key_packages", &made.to_bytes())?;
+                db::set_meta(db, "last_resort", &[1])?;
+            }
+            Ok(())
+        })?;
+        self.ask.key_packages = few || first;
+        Ok(())
+    }
+
+    fn welcomes(&mut self, all: &[Welcome]) -> Res<()> {
+        for w in all {
+            let known =
+                db::group(clean(&self.db)?, w.group)?.is_some_and(|r| r.state == State::Active && r.cursor >= w.seq);
+            let came_in = known
+                || match self.step(|db, t| {
+                    t.welcomed(db, w)?;
+                    db::set_meta(db, "welcome", &w.number.to_bytes())
+                }) {
+                    Ok(()) => true,
+                    Err(e @ Error::Db(_)) => return Err(e),
+                    Err(_) => false,
+                };
+            if !came_in || known {
+                self.step(|db, _| {
+                    if !came_in {
+                        // It could not be opened. If the group is this person's, the device comes in by itself.
+                        db::trouble(db, w.group, w.seq, "a welcome that could not be opened")?;
+                    }
+                    db::set_meta(db, "welcome", &w.number.to_bytes())
+                })?;
+                self.ask.groups.raise();
+            }
+        }
+        self.ask.welcomes.answered();
+        self.ask.welcomes.now |= !all.is_empty();
+        Ok(())
+    }
+
+    fn groups(&mut self, all: &[GroupState]) -> Res<()> {
+        self.step(|db, _| {
+            for g in all.iter().filter(|g| !matches!(db::group(db, g.head.group), Ok(Some(_)))) {
+                db::put_group(db, g.head.group, State::Wanted, 0)?;
+            }
+            Ok(())
+        })?;
+        for g in all {
+            self.saw(&g.head);
+            g.gone.0.iter().for_each(|a| self.ask.chain(*a));
+        }
+        self.ask.groups.answered();
+        Ok(())
+    }
+
+    fn chain_of(&mut self, a: AccountId, chain: &[SignedStatement]) -> Res<()> {
+        let revoked = Devices::from_chain(a, chain).map(|d| d.revoked).unwrap_or_default();
+        let papers: Vec<&SignedStatement> =
+            chain.iter().filter(|s| !s.statement.admit && revoked.contains(&s.statement.device)).collect();
+        let mine = papers.iter().any(|s| s.statement.device == self.me().device);
+        self.step(|db, t| {
+            for s in &papers {
+                db::revoke(db, s)?;
+            }
+            db::groups_in(db, State::Active)?.into_iter().try_for_each(|g| t.settle(db, g, false))
+        })?;
+        settle(&mut self.ask.chains, &a);
+        self.signed_out |= mine;
+        Ok(())
+    }
+
+    fn opened(&mut self, g: GroupId, r: &Response) -> Res<()> {
+        self.step(|db, t| match r {
+            Response::Accepted(_) => {
+                db::drop_pending(db, g)?;
+                db::put_group(db, g, State::Active, 0)
+            }
+            // The other person opened it first. This device comes into theirs, and what was written goes there.
+            Response::Refused(Refusal::AlreadyExists) => {
+                t.forget(db, g)?;
+                db::drop_pending(db, g)?;
+                db::put_group(db, g, State::Wanted, 0)
+            }
+            _ => {
+                db::drop_pending(db, g)?;
+                db::trouble(db, g, 0, "a group that could not be opened")?;
+                db::put_group(db, g, State::Out, 0)
+            }
+        })
+    }
+
+    fn come_in(&mut self, i: &JoinInfo) -> Res<()> {
+        match self.step(|db, t| t.come_in(db, i)) {
+            Err(e @ Error::Db(_)) => Err(e),
+            Err(Error::Rule(Deny::Banned)) => self.step(|db, _| {
+                db::trouble(db, i.group, 0, "this device was not let in")?;
+                db::put_group(db, i.group, State::Out, 0)
+            }),
+            Err(why) => self.step(|db, _| {
+                db::trouble(db, i.group, 0, &format!("a group that is not what it says: {why}"))?;
+                db::put_group(db, i.group, State::Halted, 0)
+            }),
+            Ok(()) => Ok(()),
+        }
+    }
+
+    fn committed(&mut self, g: GroupId, r: &Response, now_ms: u64) -> Res<()> {
+        let Some(row) = db::group(clean(&self.db)?, g)? else { return Ok(()) };
+        if db::pending(clean(&self.db)?, g)?.is_none() {
+            return Ok(()); // a welcome, or somebody else's commit, came first
+        }
+        if row.state == State::Joining {
+            if *r == Response::Refused(Refusal::WelcomeWaiting) {
+                self.ask.welcomes.raise();
+            }
+            return self.step(|db, t| {
+                db::drop_pending(db, g)?;
+                match r {
+                    Response::Accepted(a) => {
+                        db.execute("DELETE FROM heard WHERE grp = ?1", [&g.0])?;
+                        db::put_group(db, g, State::Active, a.seq)?;
+                        db.execute("UPDATE grp SET ticket = NULL WHERE id = ?1", [&g.0])?;
+                        t.settle(db, g, true)
+                    }
+                    Response::Refused(Refusal::EpochMoved | Refusal::WelcomeWaiting) => {
+                        t.forget(db, g)?;
+                        db::put_group(db, g, State::Wanted, 0)
+                    }
+                    _ => {
+                        t.forget(db, g)?;
+                        db::trouble(db, g, 0, "this device was not let in")?;
+                        db::put_group(db, g, State::Out, 0)
+                    }
+                }
+            });
+        }
+        match r {
+            // It takes effect when it comes in the log, in its place.
+            Response::Accepted(a) => self.saw(&GroupHead { group: g, last_seq: a.seq }),
+            Response::Refused(Refusal::EpochMoved) => {
+                self.step(|db, t| t.undo_commit(db, g))?;
+                self.ask.behind(g);
+            }
+            _ => {
+                let intent = db::pending(clean(&self.db)?, g)?.and_then(|p| p.intent);
+                self.step(|db, t| t.undo_commit(db, g))?;
+                if let Some(n) = intent {
+                    self.later(n, now_ms)?;
+                }
+                self.ask.behind(g);
+            }
+        }
+        Ok(())
+    }
+
+    fn claimed(&mut self, a: AccountId, r: Response, now_ms: u64) -> Res<()> {
+        let Some((g, n, whose)) = self.claim.take().filter(|c| c.2 == a) else { return Ok(()) };
+        let offered = if let Response::KeyPackages(k) = r { k.0 } else { Vec::new() };
+        let inside = self.members(g)?.iter().any(|m| m.account == whose);
+        if offered.is_empty() && !inside {
+            return self.later(n, now_ms); // not here yet
+        }
+        self.make_commit(g, n, &Intent::Add(a), &offered, now_ms)
+    }
+
+    fn entries(&mut self, f: &Fetch, e: &Entries, now_ms: u64) -> Res<()> {
+        for x in &e.entries.0 {
+            if let Err(why) = self.step(|db, t| t.take(db, f.group, x, now_ms)) {
+                // Once may be the device; every time, it is the entry.
+                let strikes = self.strikes.entry((f.group, x.seq)).or_default();
+                *strikes += 1;
+                if matches!(why, Error::Db(_)) || *strikes < TRIES {
+                    return Err(why);
+                }
+                self.step(|db, t| t.give_up(db, f.group, x))?;
+            }
+            self.strikes.remove(&(f.group, x.seq));
+        }
+        if !e.more {
+            settle(&mut self.ask.behind, &f.group);
+            // What was heard while this was on its way is still ahead.
+            if !self.ask.behind.contains_key(&f.group) {
+                self.heads.remove(&f.group);
+            }
+        }
+        Ok(())
+    }
+
+    fn published(&mut self, p: &Publish, r: &Published) -> Res<()> {
+        self.step(|db, _| {
+            for (m, seq) in p.messages.0.iter().zip(&r.seqs.0) {
+                db.execute("UPDATE message SET seq = ?1 WHERE grp = ?2 AND id = ?3", params![seq, p.group.0, m.id])?;
+                db.execute("DELETE FROM outbox WHERE id = ?1", [&m.id])?;
+            }
+            match (&r.stopped, p.messages.0.get(r.seqs.0.len())) {
+                // Somebody came or went. The log says who, and then these are closed again for whoever is there.
+                (Some(Refusal::EpochTooOld | Refusal::Busy | Refusal::TooMany) | None, _) | (_, None) => {}
+                (Some(_), Some(m)) => {
+                    db.execute("DELETE FROM outbox WHERE id = ?1", [&m.id])?;
+                    db::trouble(db, p.group, 0, "a message that the server refused")?;
+                }
+            }
+            Ok(())
+        })?;
+        if let Some(last) = r.seqs.0.last() {
+            self.saw(&GroupHead { group: p.group, last_seq: *last });
+        }
+        if r.stopped.is_some() {
+            self.ask.behind(p.group);
+        }
+        Ok(())
+    }
+
+    /// Changes this device's keys in every group where it is time, so that keys that leaked stop being good.
+    pub fn renew(&mut self, now_ms: u64) -> Res<()> {
+        self.step(|db, t| {
+            for g in db::groups_in(db, State::Active)? {
+                let k = format!("renewed/{}", hex(&g.0));
+                let last = db::get_meta(db, &k)?.and_then(|n| u64::from_bytes(&n).ok());
+                if last.is_some_and(|l| now_ms < l.saturating_add(RENEW_MS)) {
+                    continue;
+                }
+                db::set_meta(db, &k, &now_ms.to_bytes())?;
+                // Not everybody at once.
+                let wait = u64::from(u16::from_be_bytes(t.random())) * 50;
+                want(db, g, &Intent::Renew, now_ms + wait)?;
+            }
+            Ok(())
+        })
+    }
+    /// The kind of group, for whoever lists them.
+    pub fn is_private(&self, g: GroupId) -> Res<bool> {
+        Ok(self.chats()?.iter().any(|c| c.group == g && c.policy.as_ref().is_some_and(|p| p.kind == Kind::Dm)))
+    }
+}

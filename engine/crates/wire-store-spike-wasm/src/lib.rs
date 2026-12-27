@@ -2,7 +2,6 @@
 //!
 //! Only to measure and to try to break. It is not `wire-store`: there are no migrations, no outbox and no search here.
 #![cfg(target_arch = "wasm32")]
-#![deny(unsafe_code)]
 
 use rusqlite::{params, Connection, OpenFlags};
 use sqlite_wasm_rs::WasmOsCallback;

@@ -1,0 +1,21 @@
+[package]
+name = "wire-policy"
+description = "Who may do what in a group: the same rules on every device and on the server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+openmls.workspace = true
+wire-types.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+k256.workspace = true
+openmls_rust_crypto.workspace = true
+openmls_traits.workspace = true
+
+[lints]
+workspace = true

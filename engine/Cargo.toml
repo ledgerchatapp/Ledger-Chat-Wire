@@ -1,30 +1,57 @@
-# Ledger Chat's own message engine (docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md). Only phase F0 so far: does OpenMLS with
-# the post-quantum suite run in a browser, how much does it weigh and how long does it take. Nothing here reaches the app.
+# Ledger Chat's own message engine (docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md, docs/protocol/WIRE_SPEC.md).
+# Nothing here reaches the app.
 [workspace]
 resolver = "2"
-members = ["crates/wire-spike", "crates/wire-spike-wasm", "crates/wire-store-spike-wasm"]
+members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# Exact versions: these five decide the bytes that travel (docs/wire/STATUS.md).
+# Exact versions on purpose: the group encryption is what everything else rests on.
 [workspace.dependencies]
 openmls = { version = "=0.10.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_traits = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
-openmls_rust_crypto = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_libcrux_crypto = { version = "=0.5.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_sqlite_storage = "=0.4.0"
+rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled", "fallible_uint", "hooks"] }
+ciborium = "=0.2.2"
+serde = "1"
+openmls_memory_storage = "=0.7.0"
+ed25519-dalek = "=3.0.0"
+k256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
+sha2 = "=0.11.3"
+sha3 = "=0.12.0"
+wire-types = { path = "crates/wire-types" }
+wire-core = { path = "crates/wire-core" }
+wire-server = { path = "crates/wire-server", default-features = false }
+wire-policy = { path = "crates/wire-policy" }
 
 [workspace.lints.rust]
-unused_must_use = "deny"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
 
 [profile.release]
+opt-level = 3
+lto = "thin"
+overflow-checks = true
+
+# Phase F0 (crates/wire-spike*) is weighed with the settings it was measured with.
+[profile.spike]
+inherits = "release"
 opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+overflow-checks = false

@@ -1,0 +1,23 @@
+[package]
+name = "wire-core"
+description = "The message engine of a device: what it keeps, what it sends and what it accepts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ciborium.workspace = true
+ed25519-dalek.workspace = true
+openmls.workspace = true
+openmls_rust_crypto.workspace = true
+openmls_sqlite_storage.workspace = true
+openmls_traits.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+wire-policy.workspace = true
+wire-types.workspace = true
+
+[lints]
+workspace = true

@@ -8,7 +8,7 @@ Revisión interna; no sustituye a una externa.
 | Fase | Estado | Prueba |
 |---|---|---|
 | F0 · ¿Se puede? | **En curso.** Hechas la 1, la 2 y la 6; la 3, en Chrome; de la 4, lo que se puede medir en un ordenador. Falta la 5 | `.github/workflows/wire-engine.yml` |
-| F1 a F12 | Sin empezar | |
+| F1 en adelante | Los formatos, las reglas, el servidor y el motor de un dispositivo están en #925, de otra sesión | `docs/protocol/WIRE_SPEC.md`, `.github/workflows/wire.yml` |
 
 ### F0, tarea a tarea
 
@@ -55,8 +55,8 @@ SQLite 3.54.0 con SQLite3 Multiple Ciphers 2.6.1 (ChaCha20-Poly1305), en los fic
 | Brotli | |
 |---|---:|
 | Cifrado, `rustcrypto` / `libcrux` | 360 / 415 KB |
-| Historial | 447 KB |
-| **Juntos, el que más pesa** | **862 KB** (tope 4 MB; meta 2 MB) |
+| Historial | 449 KB |
+| **Juntos, el que más pesa** | **864 KB** (tope 4 MB; meta 2 MB) |
 
 Son dos ficheros. En uno solo pesarían algo menos. Faltan las reglas del grupo, la búsqueda y la entrega.
 

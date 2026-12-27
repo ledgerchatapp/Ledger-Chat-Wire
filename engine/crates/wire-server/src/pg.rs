@@ -1,0 +1,227 @@
+//! The database of production: PostgreSQL.
+
+use crate::store::*;
+use postgres::{Client, NoTls, Row, Transaction};
+use wire_types::*;
+
+const DAY_MS: u64 = 86_400_000;
+
+impl From<postgres::Error> for StoreError {
+    /// The code and nothing else: the text of an error can carry what was being written.
+    fn from(e: postgres::Error) -> Self {
+        Self(
+            e.code()
+                .map_or_else(|| "the connection to the database failed".into(), |c| format!("SQLSTATE {}", c.code())),
+        )
+    }
+}
+fn odd<E>(_: E) -> StoreError {
+    StoreError("a row that cannot be read".into())
+}
+fn n(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+fn u(r: &Row, i: usize) -> Stored<u64> {
+    u64::try_from(r.try_get::<_, i64>(i)?).map_err(odd)
+}
+fn id(r: &Row, i: usize) -> Stored<[u8; 32]> {
+    r.try_get::<_, &[u8]>(i)?.try_into().map_err(odd)
+}
+
+/// Opens a connection and leaves the tables ready. Several servers can start at once.
+pub fn connect(url: &str) -> Stored<Client> {
+    let mut c = Client::connect(url, NoTls)?;
+    let mut t = c.transaction()?;
+    t.execute("SELECT pg_advisory_xact_lock(7739)", &[])?;
+    t.batch_execute(include_str!("schema.sql"))?;
+    t.commit()?;
+    Ok(c)
+}
+
+/// Once a day at least: makes the days to come, and drops the ones that are over.
+pub fn keep_days(c: &mut Client, now_ms: u64, keep: u64) -> Stored<()> {
+    let today = now_ms / DAY_MS;
+    let mut t = c.transaction()?;
+    t.execute("SELECT pg_advisory_xact_lock(7739)", &[])?;
+    for d in today.saturating_sub(1)..today + 4 {
+        t.batch_execute(&format!(
+            "CREATE TABLE IF NOT EXISTS entry_{d} PARTITION OF entry FOR VALUES FROM ({d}) TO ({})",
+            d + 1
+        ))?;
+    }
+    let q = "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = 'entry'::regclass";
+    for r in t.query(q, &[])? {
+        let name: &str = r.try_get(0)?;
+        let old = name.strip_prefix("entry_").and_then(|d| d.parse::<u64>().ok()).filter(|d| d + keep < today);
+        if let Some(d) = old {
+            t.batch_execute(&format!("DROP TABLE entry_{d}"))?;
+        }
+    }
+    t.commit()?;
+    Ok(())
+}
+
+pub struct PgTx<'a>(pub Transaction<'a>);
+
+fn entry(r: &Row) -> Stored<Entry> {
+    let id = r.try_get::<_, &[u8]>(3)?.try_into().map_err(odd)?;
+    Ok(Entry { seq: u(r, 0)?, accepted_at: u(r, 1)?, is_commit: r.try_get(2)?, id, bytes: Blob(r.try_get(4)?) })
+}
+fn seat(r: &Row) -> Stored<Seat> {
+    let until = r.try_get::<_, Option<i64>>(3)?.map(u64::try_from).transpose().map_err(odd)?;
+    Ok(Seat { device: DeviceId(id(r, 0)?), account: AccountId(id(r, 1)?), from: u(r, 2)?, until })
+}
+
+fn group_row(group: GroupId, r: &Row) -> Stored<GroupRow> {
+    let (epoch, roster_epoch, last_seq) = (u(r, 0)?, u(r, 1)?, u(r, 2)?);
+    let (by_name, creator) = (r.try_get(3)?, DeviceId(id(r, 4)?));
+    let (group_info, tree) = (r.try_get(5)?, r.try_get(6)?);
+    Ok(GroupRow { id: group, epoch, roster_epoch, last_seq, by_name, creator, group_info, tree })
+}
+
+impl Tx for PgTx<'_> {
+    fn chain(&mut self, account: AccountId) -> Stored<Vec<SignedStatement>> {
+        let rows =
+            self.0.query("SELECT bytes FROM statement WHERE account = $1 ORDER BY number", &[&&account.0[..]])?;
+        rows.iter().map(|r| SignedStatement::from_bytes(r.try_get(0)?).map_err(odd)).collect()
+    }
+    fn lock_chain(&mut self, account: AccountId) -> Stored<()> {
+        let [a, b, c, d, e, f, g, h, ..] = account.0;
+        let key = i64::from_be_bytes([a, b, c, d, e, f, g, h]);
+        self.0.execute("SELECT pg_advisory_xact_lock($1)", &[&key])?;
+        Ok(())
+    }
+    fn append_statement(&mut self, account: AccountId, s: &SignedStatement) -> Stored<()> {
+        let st = &s.statement;
+        let number = i32::try_from(st.number).map_err(odd)?;
+        self.0.execute("INSERT INTO statement VALUES($1, $2, $3)", &[&&account.0[..], &number, &s.to_bytes()])?;
+        let q = "INSERT INTO device(id, account, active) VALUES($1, $2, $3) ON CONFLICT(id) DO UPDATE SET active = $3";
+        self.0.execute(q, &[&&st.device.0[..], &&account.0[..], &st.admit])?;
+        Ok(())
+    }
+    fn account_of(&mut self, device: DeviceId) -> Stored<Option<AccountId>> {
+        let r = self.0.query_opt("SELECT account FROM device WHERE id = $1 AND active", &[&&device.0[..]])?;
+        r.map(|r| id(&r, 0).map(AccountId)).transpose()
+    }
+    fn add_key_package(&mut self, device: DeviceId, bytes: &[u8], last_resort: bool) -> Stored<()> {
+        if last_resort {
+            self.0.execute("DELETE FROM key_package WHERE device = $1 AND last_resort", &[&&device.0[..]])?;
+        }
+        let q = "INSERT INTO key_package(hash, device, bytes, last_resort) VALUES(sha256($2), $1, $2, $3) ON CONFLICT DO NOTHING";
+        self.0.execute(q, &[&&device.0[..], &bytes, &last_resort])?;
+        Ok(())
+    }
+    fn key_package_count(&mut self, device: DeviceId) -> Stored<u32> {
+        let q = "SELECT count(*) FROM key_package WHERE device = $1 AND bytes IS NOT NULL AND NOT last_resort";
+        u32::try_from(self.0.query_one(q, &[&&device.0[..]])?.try_get::<_, i64>(0)?).map_err(odd)
+    }
+    fn take_key_package(&mut self, device: DeviceId) -> Stored<Option<Vec<u8>>> {
+        // Two people at once get two different ones: whoever finds a row taken goes on to the next.
+        let q =
+            "WITH k AS (SELECT hash, bytes FROM key_package WHERE device = $1 AND bytes IS NOT NULL AND NOT last_resort
+                   ORDER BY n LIMIT 1 FOR UPDATE SKIP LOCKED)
+                 UPDATE key_package p SET bytes = NULL FROM k WHERE p.hash = k.hash RETURNING k.bytes";
+        if let Some(r) = self.0.query_opt(q, &[&&device.0[..]])? {
+            return Ok(Some(r.try_get(0)?));
+        }
+        let r =
+            self.0.query_opt("SELECT bytes FROM key_package WHERE device = $1 AND last_resort", &[&&device.0[..]])?;
+        Ok(r.map(|r| r.try_get(0)).transpose()?)
+    }
+    fn lock_group(&mut self, group: GroupId) -> Stored<Option<GroupRow>> {
+        let q = "SELECT epoch, roster_epoch, last_seq, by_name, creator, group_info, tree FROM grp WHERE id = $1 FOR UPDATE";
+        self.0.query_opt(q, &[&&group.0[..]])?.map(|r| group_row(group, &r)).transpose()
+    }
+    fn lock_head(&mut self, group: GroupId) -> Stored<Option<GroupRow>> {
+        let q = "SELECT epoch, roster_epoch, last_seq, by_name, creator, ''::bytea, ''::bytea FROM grp WHERE id = $1 FOR UPDATE";
+        self.0.query_opt(q, &[&&group.0[..]])?.map(|r| group_row(group, &r)).transpose()
+    }
+    fn insert_group(&mut self, g: &GroupRow) -> Stored<bool> {
+        let q = "INSERT INTO grp VALUES($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING";
+        let v = [n(g.epoch), n(g.roster_epoch), n(g.last_seq)];
+        let id = &g.id.0[..];
+        Ok(self.0.execute(q, &[&id, &v[0], &v[1], &v[2], &g.by_name, &&g.creator.0[..], &g.group_info, &g.tree])? == 1)
+    }
+    fn update_group(&mut self, g: &GroupRow) -> Stored<()> {
+        let v = [n(g.epoch), n(g.roster_epoch), n(g.last_seq)];
+        let q = "UPDATE grp SET epoch = $2, roster_epoch = $3, last_seq = $4, group_info = $5, tree = $6 WHERE id = $1";
+        self.0.execute(q, &[&&g.id.0[..], &v[0], &v[1], &v[2], &g.group_info, &g.tree])?;
+        Ok(())
+    }
+    fn count_entries(&mut self, g: &GroupRow) -> Stored<()> {
+        self.0.execute("UPDATE grp SET last_seq = $2 WHERE id = $1", &[&&g.id.0[..], &n(g.last_seq)])?;
+        Ok(())
+    }
+    fn append(&mut self, group: GroupId, by: DeviceId, e: &Entry) -> Stored<()> {
+        let day = i32::try_from(e.accepted_at / DAY_MS).map_err(odd)?;
+        let q = "INSERT INTO entry VALUES($1, $2, $3, $4, $5, $6, $7, $8)";
+        let id = &group.0[..];
+        self.0
+            .execute(q, &[&day, &id, &n(e.seq), &n(e.accepted_at), &e.is_commit, &&e.id[..], &&by.0[..], &e.bytes.0])?;
+        Ok(())
+    }
+    fn find(&mut self, group: GroupId, mid: MessageId) -> Stored<Option<(u64, DeviceId)>> {
+        let r = self
+            .0
+            .query_opt("SELECT seq, device FROM entry WHERE grp = $1 AND id = $2", &[&&group.0[..], &&mid[..]])?;
+        r.map(|r| Ok((u(&r, 0)?, DeviceId(id(&r, 1)?)))).transpose()
+    }
+    fn read(&mut self, group: GroupId, after: u64, until: u64, limit: usize) -> Stored<Vec<Entry>> {
+        let q = "SELECT seq, accepted_at, is_commit, id, bytes FROM entry WHERE grp = $1 AND seq > $2 AND seq <= $3 ORDER BY seq LIMIT $4";
+        self.0.query(q, &[&&group.0[..], &n(after), &n(until), &(limit as i64)])?.iter().map(entry).collect()
+    }
+    fn seat(&mut self, group: GroupId, device: DeviceId) -> Stored<Option<Seat>> {
+        let q = "SELECT device, account, from_seq, until_seq FROM seat WHERE grp = $1 AND device = $2";
+        self.0.query_opt(q, &[&&group.0[..], &&device.0[..]])?.map(|r| seat(&r)).transpose()
+    }
+    fn seats(&mut self, group: GroupId) -> Stored<Vec<Seat>> {
+        let q = "SELECT device, account, from_seq, until_seq FROM seat WHERE grp = $1 ORDER BY device";
+        self.0.query(q, &[&&group.0[..]])?.iter().map(seat).collect()
+    }
+    fn put_seat(&mut self, group: GroupId, s: &Seat) -> Stored<()> {
+        let q = "INSERT INTO seat VALUES($1, $2, $3, $4, $5) ON CONFLICT(grp, device) DO UPDATE SET from_seq = $4, until_seq = $5";
+        self.0.execute(q, &[&&group.0[..], &&s.device.0[..], &&s.account.0[..], &n(s.from), &s.until.map(n)])?;
+        Ok(())
+    }
+    fn add_person(&mut self, group: GroupId, account: AccountId) -> Stored<()> {
+        self.0
+            .execute("INSERT INTO person VALUES($1, $2) ON CONFLICT DO NOTHING", &[&&account.0[..], &&group.0[..]])?;
+        Ok(())
+    }
+    fn remove_person(&mut self, group: GroupId, account: AccountId) -> Stored<()> {
+        self.0.execute("DELETE FROM person WHERE account = $1 AND grp = $2", &[&&account.0[..], &&group.0[..]])?;
+        Ok(())
+    }
+    fn belongs(&mut self, account: AccountId, group: GroupId) -> Stored<bool> {
+        let q = "SELECT 1 FROM person WHERE account = $1 AND grp = $2";
+        Ok(self.0.query_opt(q, &[&&account.0[..], &&group.0[..]])?.is_some())
+    }
+    fn groups_of(&mut self, account: AccountId) -> Stored<Vec<GroupHead>> {
+        let q = "SELECT g.id, g.last_seq FROM person p JOIN grp g ON g.id = p.grp WHERE p.account = $1 ORDER BY g.id LIMIT $2";
+        let rows = self.0.query(q, &[&&account.0[..], &(MAX_GROUPS as i64)])?;
+        rows.iter().map(|r| Ok(GroupHead { group: GroupId(id(r, 0)?), last_seq: u(r, 1)? })).collect()
+    }
+    fn gone(&mut self, group: GroupId) -> Stored<Vec<AccountId>> {
+        let q = "SELECT DISTINCT s.account FROM seat s JOIN device d ON d.id = s.device WHERE s.grp = $1 AND s.until_seq IS NULL AND NOT d.active";
+        self.0.query(q, &[&&group.0[..]])?.iter().map(|r| Ok(AccountId(id(r, 0)?))).collect()
+    }
+    fn add_welcome(&mut self, device: DeviceId, group: GroupId, seq: u64, welcome: &[u8], tree: &[u8]) -> Stored<()> {
+        let q = "WITH d AS (UPDATE device SET welcomes = welcomes + 1 WHERE id = $1 RETURNING welcomes)
+                 INSERT INTO welcome SELECT $1, d.welcomes, $2, $3, $4, $5 FROM d";
+        self.0.execute(q, &[&&device.0[..], &&group.0[..], &n(seq), &welcome, &tree])?;
+        Ok(())
+    }
+    fn has_welcome(&mut self, device: DeviceId, group: GroupId) -> Stored<bool> {
+        let q = "SELECT 1 FROM welcome WHERE device = $1 AND grp = $2 LIMIT 1";
+        Ok(self.0.query_opt(q, &[&&device.0[..], &&group.0[..]])?.is_some())
+    }
+    fn welcomes(&mut self, device: DeviceId, after: u64, limit: usize) -> Stored<Vec<Welcome>> {
+        self.0.execute("DELETE FROM welcome WHERE device = $1 AND number <= $2", &[&&device.0[..], &n(after)])?;
+        let q = "SELECT number, grp, seq, bytes, tree FROM welcome WHERE device = $1 ORDER BY number LIMIT $2";
+        let row = |r: &Row| {
+            let (welcome, tree) = (Blob(r.try_get(3)?), Blob(r.try_get(4)?));
+            Ok(Welcome { number: u(r, 0)?, group: GroupId(id(r, 1)?), seq: u(r, 2)?, welcome, tree })
+        };
+        self.0.query(q, &[&&device.0[..], &(limit as i64)])?.iter().map(row).collect()
+    }
+}
