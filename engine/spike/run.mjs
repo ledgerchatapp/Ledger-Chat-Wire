@@ -6,10 +6,10 @@
 // Not covered: a phone, storage, a network.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import http from 'node:http';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { brotliCompressSync, constants } from 'node:zlib';
+import { POLICY, serve } from './serve.mjs';
 
 const here = import.meta.dirname, engine = path.resolve(here, '..');
 const PROVIDERS = ['rustcrypto', 'libcrux'];
@@ -31,16 +31,7 @@ const weight = Object.fromEntries(PROVIDERS.map((p) => {
   return [p, { bytes: raw.length, brotli: brotliCompressSync(raw, { params: { [constants.BROTLI_PARAM_QUALITY]: 11, [constants.BROTLI_PARAM_SIZE_HINT]: raw.length } }).length, sha256: createHash('sha256').update(raw).digest('hex') }];
 }));
 
-const TYPES = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.wasm': 'application/wasm' };
-const POLICY = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'self' blob:; img-src data:; object-src 'none'; base-uri 'self'";
-const server = http.createServer((q, r) => {
-  const name = path.normalize(decodeURIComponent(new URL(q.url, 'http://x').pathname)), file = path.join(here, name);
-  r.setHeader('content-security-policy', POLICY);
-  if (name === '/') { r.setHeader('content-type', 'text/html'); return void r.end('<!doctype html><meta charset="utf-8"><title>F0</title><link rel="icon" href="data:,"><script type="module" src="./page.mjs"></script>'); }
-  if (!file.startsWith(here + path.sep) || !TYPES[path.extname(file)] || !existsSync(file) || !statSync(file).isFile()) { r.statusCode = 404; return void r.end(); }
-  r.setHeader('content-type', TYPES[path.extname(file)]); r.end(readFileSync(file));
-});
-await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+const site = await serve('page.mjs');
 
 const name = process.env.BROWSER || 'chromium', slow = Number(process.env.SLOW || 1);
 const pw = await import('playwright');
@@ -52,7 +43,7 @@ for (const p of PROVIDERS) {
   const page = await browser.newPage(); // A new page each time: nothing is warm.
   page.on('pageerror', (e) => console.log('     page error:', String(e).slice(0, 200)));
   page.on('console', (m) => { if (m.type() === 'error') console.log('     console:', m.text().slice(0, 200)); });
-  await page.goto(`http://127.0.0.1:${server.address().port}/`);
+  await page.goto(site.url);
   await page.waitForFunction('window.ready');
   // Slowing a page does not slow its workers, so that measure is taken in the page.
   if (slow > 1) await (await page.context().newCDPSession(page)).send('Emulation.setCPUThrottlingRate', { rate: slow });
@@ -65,6 +56,6 @@ for (const p of PROVIDERS) {
   console.log(`     ${p}: a message ${run.ms.write.toFixed(2)} ms to write, ${run.ms.read.toFixed(2)} to read; a group of 50 made in ${run.ms.group50.toFixed(0)} ms; ${run.memoryMB} MB; one text ${run.bytes.text} B, key package ${run.bytes.keyPackage} B`);
   await page.close();
 }
-await browser.close(); server.close();
+await browser.close(); site.close();
 writeFileSync(path.join(here, `report-${name}${slow > 1 ? `-x${slow}` : ''}.json`), JSON.stringify(report, null, 2) + '\n');
 process.exit(bad ? 1 : 0);

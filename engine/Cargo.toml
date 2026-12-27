@@ -2,7 +2,7 @@
 # the post-quantum suite run in a browser, how much does it weigh and how long does it take. Nothing here reaches the app.
 [workspace]
 resolver = "2"
-members = ["crates/wire-spike", "crates/wire-spike-wasm"]
+members = ["crates/wire-spike", "crates/wire-spike-wasm", "crates/wire-store-spike-wasm"]
 
 [workspace.package]
 version = "0.0.0"

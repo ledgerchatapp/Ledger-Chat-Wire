@@ -1,0 +1,26 @@
+[package]
+name = "wire-store-spike-wasm"
+description = "F0: does an encrypted SQLite keep a history in the browser's private files, and what does it cost?"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+# The version of rusqlite is the one of openmls_sqlite_storage 0.4.0, the storage OpenMLS brings: only one SQLite fits in a build, and
+# with that one its keys and our messages can be saved in the same transaction. It does not admit sqlite-wasm-rs 0.7 yet.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rusqlite = "=0.41.1"
+# SQLite 3.54.0 with SQLite3 Multiple Ciphers 2.6.1. Its default cipher: ChaCha20-Poly1305, with a check on every page.
+sqlite-wasm-rs = { version = "=0.6.3", default-features = false, features = ["wasm-bindgen", "sqlite3mc"] }
+# The browser's private files (OPFS), through handles opened beforehand: it needs no shared memory, so no special headers.
+sqlite-wasm-vfs = { version = "=0.3.1", default-features = false, features = ["sahpool"] }
+wasm-bindgen = "=0.2.128"
+wasm-bindgen-futures = "=0.4.78"
+zeroize = "=1.9.2"
