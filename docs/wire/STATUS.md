@@ -90,6 +90,20 @@ En los ordenadores de GitHub, guardar un mensaje cuesta 24 ms en Firefox 144 y 0
 
 En las tres, todos los mensajes llegaron una vez y en orden. En la tercera hubo 87 reconexiones.
 
+Con mucha gente conectada, el mismo día y en la misma máquina de dos núcleos:
+
+| | Mensajes | Por segundo | Mediana | 95 de cada 100 | 99 de cada 100 | Memoria del servidor |
+|---|---:|---:|---:|---:|---:|---:|
+| 10.000 dispositivos quietos y 200 que hablan | 6.000 | 69 | 24 ms | 84 ms | 171 ms | 114 MB |
+| 1.000 dispositivos que hablan todos | 10.000 | 104 | 782 ms | 2.275 ms | 2.877 ms | 150 MB |
+
+- **Cada conexión ocupaba 133 KB, y ahora 9.** La librería reserva 128 KB para leer de cada una. Con 10.000 conexiones eran 1.336 MB, y la máquina prevista en Fly tiene 512: se habría quedado sin memoria hacia las 3.700. Lo encontró esta medida.
+- Si el servidor muere con los 10.000 dentro, todos están de vuelta en menos de cuatro segundos desde que arranca otro.
+- En la segunda fila el límite es quien mide: los mil dispositivos cifran de verdad en los mismos dos núcleos. Con 4.000 así, la herramienta no da abasto y la prueba no termina, con el servidor al 11 % de un núcleo. No dice nada del servidor.
+- **Sin medir:** la máquina de Fly (un núcleo compartido) y la red de verdad.
+
+Se repite con `wire-load` (`engine/crates/wire-sim/src/load.rs`).
+
 ### En la página, con el código de la app
 
 Chromium 143 en los ordenadores de GitHub, con el servicio real detrás. Dos personas, varias ventanas, conexiones que se cortan y el navegador cerrado de golpe.

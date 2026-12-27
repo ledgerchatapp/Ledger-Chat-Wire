@@ -204,7 +204,11 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>) -> Result<(), Fault> {
             _ => Ok(ok),
         }
     };
-    let limits = WebSocketConfig::default().max_message_size(Some(MAX_FRAME)).max_frame_size(Some(MAX_FRAME));
+    // The library keeps 128 KB for each connection to read into: with ten thousand quiet phones, 1.3 GB of nothing.
+    let limits = WebSocketConfig::default()
+        .read_buffer_size(4 * 1024)
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME));
     let accept = tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(limits));
     let ws = tokio::time::timeout(Duration::from_secs(10), accept).await??;
     let (mut out, mut input) = ws.split();

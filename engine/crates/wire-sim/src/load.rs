@@ -4,6 +4,10 @@
 //! another when one stops answering: a server can be killed while this runs. At the end every message has to be on
 //! both sides, once, in the same order. The token key is made here from `WIRE_LOAD_SEED`; `wire-load keys` prints the
 //! public set for the server.
+//!
+//! `wire-load hold <devices> <seconds> <ws url>` only keeps connections open, as phones that nobody is looking at: each one
+//! signs its way in, answers when it is asked if it is there, and comes back if it is cut. A real device costs far more to
+//! this program than to the server, so this is how to see many of them without measuring this program.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
@@ -155,11 +159,64 @@ async fn talk(
     }
 }
 
+/// One quiet device. Gives up only when the time is over.
+async fn hold(seed: u64, url: String, until: Instant, here: Arc<AtomicUsize>, cuts: Arc<AtomicUsize>) {
+    let mut k = [0; 32];
+    randomness(seed)(&mut k);
+    let (key, account) = (ed25519_dalek::SigningKey::from_bytes(&k), AccountId(k));
+    let mut rng = Rng::new(seed);
+    // They do not all come at the same instant.
+    tokio::time::sleep(Duration::from_millis(rng.draw() % 20_000)).await;
+    while Instant::now() < until {
+        let one: Result<(), Fault> = async {
+            let (mut ws, _) = tokio::time::timeout(Duration::from_secs(20), connect_async(&url)).await??;
+            let first = ws.next().await.ok_or("gone")??;
+            let FromServer::Hello(hello) = FromServer::from_bytes(&first.into_data())? else {
+                return Err("no greeting".into());
+            };
+            let auth = FromDevice::Auth(Auth::new(&key, &hello, token(account)));
+            ws.send(Message::Binary(auth.to_bytes().into())).await?;
+            let next = ws.next().await.ok_or("gone")??;
+            let FromServer::Ready = FromServer::from_bytes(&next.into_data())? else { return Err("not let in".into()) };
+            here.fetch_add(1, Relaxed);
+            let end = async {
+                loop {
+                    tokio::select! {
+                        m = ws.next() => { m.ok_or("gone")??; }
+                        () = tokio::time::sleep_until(until.into()) => return Ok::<(), Fault>(()),
+                    }
+                }
+            }
+            .await;
+            here.fetch_sub(1, Relaxed);
+            end
+        }
+        .await;
+        if one.is_err() {
+            cuts.fetch_add(1, Relaxed);
+            tokio::time::sleep(Duration::from_millis(500 + rng.draw() % 2_000)).await;
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args[0] == "keys" {
         println!("{}", keys());
+        return;
+    }
+    if args[0] == "hold" {
+        let (many, seconds): (u64, u64) = (args[1].parse().unwrap(), args[2].parse().unwrap());
+        let (here, cuts) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let until = Instant::now() + Duration::from_secs(seconds);
+        for i in 0..many {
+            tokio::spawn(hold(now() ^ (i << 44), args[3].clone(), until, here.clone(), cuts.clone()));
+        }
+        while Instant::now() < until {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            println!("here {}, cuts {}", here.load(Relaxed), cuts.load(Relaxed));
+        }
         return;
     }
     let (pairs, messages, every): (usize, usize, u64) =
