@@ -509,7 +509,7 @@ impl Tools {
 
     fn take_message(&mut self, db: &Connection, id: GroupId, e: &Entry, now: u64) -> Res<()> {
         let own = "UPDATE message SET seq = ?1, accepted_at = ?2 WHERE grp = ?3 AND id = ?4 AND device = ?5";
-        if db.execute(own, params![e.seq, e.accepted_at, id.0, e.id, self.me.member.device.0])? == 1 {
+        if e.yours && db.execute(own, params![e.seq, e.accepted_at, id.0, e.id, self.me.member.device.0])? == 1 {
             db.execute("DELETE FROM outbox WHERE id = ?1", [&e.id])?;
             return Ok(());
         }
@@ -538,8 +538,12 @@ impl Tools {
             ProcessedMessageContent::ApplicationMessage(m) => m,
             // This device wrote it and does not remember: its database is an old copy, and writing on would use the
             // same keys twice. It comes back in as new.
-            ProcessedMessageContent::OwnPrivateMessage => {
+            ProcessedMessageContent::OwnPrivateMessage if e.yours => {
                 return self.lost(db, id, e.seq, "this device's memory is older than what it wrote");
+            }
+            // Somebody in the group sent a copy of what this device wrote, or an envelope that says to be from it.
+            ProcessedMessageContent::OwnPrivateMessage => {
+                return db::trouble(db, id, e.seq, "somebody else sent this in the name of this device");
             }
             _ => return db::trouble(db, id, e.seq, "not a message"),
         };

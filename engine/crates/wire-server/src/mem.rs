@@ -15,7 +15,7 @@ pub struct MemDb {
     seen_key_packages: BTreeSet<Vec<u8>>,
     groups: BTreeMap<GroupId, GroupRow>,
     log: BTreeMap<(GroupId, u64), (DeviceId, Entry)>,
-    ids: BTreeMap<(GroupId, MessageId), (u64, DeviceId)>,
+    ids: BTreeMap<(GroupId, DeviceId, MessageId), u64>,
     seats: BTreeMap<(GroupId, DeviceId), Seat>,
     people: BTreeSet<(AccountId, GroupId)>,
     welcomes: BTreeMap<(DeviceId, u64), Welcome>,
@@ -89,18 +89,19 @@ impl Tx for MemDb {
         Ok(())
     }
     fn append(&mut self, group: GroupId, by: DeviceId, entry: &Entry) -> Stored<()> {
-        self.ids.insert((group, entry.id), (entry.seq, by));
+        self.ids.insert((group, by, entry.id), entry.seq);
         self.log.insert((group, entry.seq), (by, entry.clone()));
         Ok(())
     }
-    fn find(&mut self, group: GroupId, id: MessageId) -> Stored<Option<(u64, DeviceId)>> {
-        Ok(self.ids.get(&(group, id)).copied())
+    fn find(&mut self, group: GroupId, by: DeviceId, id: MessageId) -> Stored<Option<u64>> {
+        Ok(self.ids.get(&(group, by, id)).copied())
     }
-    fn read(&mut self, group: GroupId, after: u64, until: u64, limit: usize) -> Stored<Vec<Entry>> {
+    fn read(&mut self, group: GroupId, who: DeviceId, after: u64, until: u64, limit: usize) -> Stored<Vec<Entry>> {
         if after >= until {
             return Ok(Vec::new());
         }
-        Ok(self.log.range((group, after + 1)..=(group, until)).take(limit).map(|(_, e)| e.1.clone()).collect())
+        let some = self.log.range((group, after + 1)..=(group, until)).take(limit);
+        Ok(some.map(|(_, (by, e))| Entry { yours: *by == who, ..e.clone() }).collect())
     }
     fn seat(&mut self, group: GroupId, device: DeviceId) -> Stored<Option<Seat>> {
         Ok(self.seats.get(&(group, device)).copied())

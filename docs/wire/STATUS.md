@@ -8,7 +8,10 @@ Revisión interna; no sustituye a una externa.
 | Fase | Estado | Prueba |
 |---|---|---|
 | F0 · ¿Se puede? | **En curso.** Hechas la 1, la 2, la 3 y la 6; de la 4, lo que se puede medir en un ordenador. Falta la 5 | `.github/workflows/wire-engine.yml` |
-| F1 en adelante | Los formatos, las reglas, el servidor y el motor de un dispositivo están en #925, de otra sesión | `docs/protocol/WIRE_SPEC.md`, `.github/workflows/wire.yml` |
+| F1 · Formatos y especificación | **Hecha** (#925). Falta que alguien de fuera la lea | `docs/protocol/WIRE_SPEC.md` |
+| F2 · Núcleo y simulador | **Hecha** (#925). Un millón de mensajes simulados: pendiente de la pasada de la noche | `engine/crates/wire-core`, `engine/crates/wire-sim`, `.github/workflows/wire.yml` |
+| F3 · Servidor | **En curso.** Funciona sobre PostgreSQL y aguanta que maten a uno de dos. Faltan el despliegue, la copia y su restauración, y la carga con 1.000 y 10.000 dispositivos | `engine/crates/wire-server`, `engine/kill-a-server.sh` |
+| F4 en adelante | Sin empezar | |
 
 ### F0, tarea a tarea
 
@@ -72,7 +75,26 @@ En los ordenadores de GitHub, guardar un mensaje cuesta 24 ms en Firefox 144 y 0
 
 **Sin verificar:** un móvil, un corte de luz y un disco lleno. WebKit en un Mac no es Safari en un iPhone.
 
+### El servidor
+
+27 de diciembre de 2026. Dos núcleos con todo dentro: PostgreSQL 16, el servidor y los dispositivos. Cada mensaje se cuenta como llegado cuando está guardado en el otro lado.
+
+| | Mensajes | Por segundo | Mediana | 95 de cada 100 | 99 de cada 100 |
+|---|---:|---:|---:|---:|---:|
+| 50 dispositivos | 3.000 | 50 | 17 ms | 32 ms | 58 ms |
+| 200 dispositivos | 6.000 | 100 | 26 ms | 88 ms | 218 ms |
+| 80 dispositivos, y muere uno de los dos servidores | 4.800 | 154 | 18 ms | 45 ms | 143 ms |
+
+En las tres, todos los mensajes llegaron una vez y en orden. En la tercera hubo 87 reconexiones.
+
+### El simulador
+
+Red que pierde y repite, programas que mueren a mitad de una escritura y discos que fallan. 1.200 mundos con el código de este cambio: 75.774 mensajes, 203.536 entregas y 23.144 muertes. Ninguno perdido, ninguno repetido.
+
 ## Lo que ha salido por el camino
+
+- **Cualquiera de un grupo podía echar a otro un momento, y hacerle perder mensajes.** OpenMLS llama «propio» a todo sobre que dice venir de este dispositivo, y eso va cerrado con una clave que tiene el grupo entero. Bastaba volver a subir un sobre ajeno: su autor tomaba su memoria por una copia vieja y salía. Cerrado, con su prueba (`nobody_puts_another_out_with_a_copy_of_their_words`). No llegó a nadie: el motor no está en la app.
+- **Dos dispositivos nuevos a la vez** dejaban a uno fuera para siempre. Ahora la persona firma otra vez y sigue, sin perder nada (`two_new_devices_at_once`).
 
 - **El plan tenía un fallo que habría dejado chats mudos.** Si «escribiendo» se cifra como un mensaje, al perder 1.001 seguidos no se abre ni el siguiente ni los que vienen detrás. Hay salida, y está probada: esas señales se cierran con una clave aparte. Se han escrito cien mil sin que el chat lo note (`engine/crates/wire-spike/tests/library_facts.rs`).
 - **Quien está dentro puede fingir que otro está escribiendo**, porque esa clave es del grupo. Vale para «escribiendo» y para nada que importe. Hay que decirlo en `WIRE_SPEC.md`.

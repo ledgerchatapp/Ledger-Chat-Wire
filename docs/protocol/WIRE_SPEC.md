@@ -79,12 +79,16 @@ Putting somebody out takes out all of their devices, writes their name among tho
 1. In one transaction: the counter of the device goes up, the text is kept, and it is on the screen as waiting.
 2. When it is its turn, it is sealed **once**, and the envelope is kept in the same transaction that moves the key forward. What is sent again is those same bytes, with the same 16-byte name.
 3. The server gives it its number in the group and answers only after it is in the database.
-4. If the answer is lost, the device asks again and gets the same number.
+4. If the answer is lost, the device asks again and gets the same number. The server goes by group, device **and** name. By the name alone, somebody in the group could silence a message on its way by being first with its name, which the server sees.
 5. If somebody came or went since it was sealed, the server refuses it for good (`EpochTooOld`). The device reads the log up to that change and seals it again for whoever is there now. It is certain by then that the first one was not taken: if it had been, it would be in the log before the change.
 
 Inside the envelope: the same name, the number of the message among those of its device in that group, the hour of the writer, the kind and the body, padded with zeros to 256 B, 1, 4, 16 or 64 KB.
 
 **Reading.** Each entry of the log is opened, kept and counted in one transaction. A name inside that is not the one outside, a number that skips, or an envelope that does not open are kept as troubles, without text, and do not stop what comes behind. A device that reads something of its own that it does not remember has an old copy of its database: going on would use keys twice, so it comes back in as new.
+
+**Whose an envelope is.** In MLS the place of its writer is closed with a key that the whole group has, and OpenMLS calls "own" whatever says to come from this device, without opening it. Anybody in the group could send again what another wrote, and its author would take its memory for an old copy and leave. So each entry says whether the server took it from the device that asks (`yours`), and only those count as its own. A server that lies here can make a device come in again, which it could do anyway by refusing to serve it.
+
+**Two devices that come in at the same moment** both sign that they are the next of their account. The server takes one. The other keeps its key and what it wrote, and the person signs once more over the chain as it is now.
 
 ## 6. Order
 

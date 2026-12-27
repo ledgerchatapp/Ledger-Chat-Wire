@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS grp(
 CREATE TABLE IF NOT EXISTS entry(
   day INT NOT NULL, grp BYTEA NOT NULL, seq BIGINT NOT NULL, accepted_at BIGINT NOT NULL, is_commit BOOLEAN NOT NULL,
   id BYTEA NOT NULL, device BYTEA NOT NULL, bytes BYTEA NOT NULL, PRIMARY KEY(grp, seq, day)) PARTITION BY RANGE(day);
-CREATE INDEX IF NOT EXISTS entry_id ON entry(grp, id);
+CREATE INDEX IF NOT EXISTS entry_name ON entry(grp, device, id);
 CREATE TABLE IF NOT EXISTS seat(
   grp BYTEA NOT NULL, device BYTEA NOT NULL, account BYTEA NOT NULL, from_seq BIGINT NOT NULL, until_seq BIGINT,
   PRIMARY KEY(grp, device));

@@ -58,8 +58,11 @@ pub trait Tx {
     /// Only the number of the last entry: writing a message does not rewrite the tree.
     fn count_entries(&mut self, row: &GroupRow) -> Stored<()>;
     fn append(&mut self, group: GroupId, by: DeviceId, entry: &Entry) -> Stored<()>;
-    fn find(&mut self, group: GroupId, id: MessageId) -> Stored<Option<(u64, DeviceId)>>;
-    fn read(&mut self, group: GroupId, after: u64, until: u64, limit: usize) -> Stored<Vec<Entry>>;
+    /// What this device already sent with this name. By its name alone, somebody else could silence a message by being
+    /// first with its name, which the server sees.
+    fn find(&mut self, group: GroupId, by: DeviceId, id: MessageId) -> Stored<Option<u64>>;
+    /// What is in the log after a point, as `who` has to see it.
+    fn read(&mut self, group: GroupId, who: DeviceId, after: u64, until: u64, limit: usize) -> Stored<Vec<Entry>>;
 
     fn seat(&mut self, group: GroupId, device: DeviceId) -> Stored<Option<Seat>>;
     fn seats(&mut self, group: GroupId) -> Stored<Vec<Seat>>;

@@ -81,6 +81,7 @@ impl Setup {
             strikes: BTreeMap::new(),
             claim: None,
             signed_out: false,
+            sign_again: false,
         };
         e.connected();
         Ok(Some(e))
@@ -144,6 +145,7 @@ pub struct Engine {
     /// The change that the key packages on their way are for.
     claim: Option<(GroupId, i64, AccountId)>,
     signed_out: bool,
+    sign_again: bool,
 }
 
 /// A message as the app shows it.
@@ -209,6 +211,15 @@ impl Engine {
     /// The database itself, for whoever has to watch over it.
     pub fn disk(&mut self) -> &mut Connection {
         &mut self.db
+    }
+    /// Another device of the same person came in at the same moment, and its statement took this one's place in the
+    /// chain. The person has to sign once more, over the chain that the server has: [`Self::start_over`] and then
+    /// [`Setup::statement`] and [`Setup::admit`]. The key of this device, and what was written, stay.
+    pub fn must_sign_again(&self) -> bool {
+        self.sign_again
+    }
+    pub fn start_over(self) -> Setup {
+        Setup { db: self.db, key: self.tools.me.key, random: self.tools.random }
     }
     /// Gives the database back, to open it again.
     pub fn close(self) -> Connection {
@@ -397,7 +408,7 @@ impl Engine {
 
     /// What to ask now, or nothing. Until [`Self::handle`] takes the answer, it says the same.
     pub fn next_request(&mut self, now_ms: u64) -> Res<Option<Request>> {
-        if self.signed_out {
+        if self.signed_out || self.sign_again {
             return Ok(None);
         }
         if self.ask.register {
@@ -551,6 +562,10 @@ impl Engine {
                 self.ask.register = false;
                 Ok(())
             }
+            (Request::Register(_), Response::Refused(Refusal::AlreadyExists)) => {
+                self.sign_again = true;
+                Ok(())
+            }
             (_, Response::Refused(Refusal::NotAllowed)) => {
                 self.signed_out = true;
                 Ok(())
@@ -620,6 +635,9 @@ impl Engine {
                     Err(e @ Error::Db(_)) => return Err(e),
                     Err(_) => false,
                 };
+            if came_in {
+                self.ask.behind(w.group); // something may have been said since
+            }
             if !came_in || known {
                 self.step(|db, _| {
                     if !came_in {
@@ -708,8 +726,10 @@ impl Engine {
             return Ok(()); // a welcome, or somebody else's commit, came first
         }
         if row.state == State::Joining {
-            if *r == Response::Refused(Refusal::WelcomeWaiting) {
-                self.ask.welcomes.raise();
+            match r {
+                Response::Refused(Refusal::WelcomeWaiting) => self.ask.welcomes.raise(),
+                Response::Accepted(_) => self.ask.behind(g), // something may have been said since
+                _ => {}
             }
             return self.step(|db, t| {
                 db::drop_pending(db, g)?;
@@ -785,9 +805,13 @@ impl Engine {
     }
 
     fn published(&mut self, p: &Publish, r: &Published) -> Res<()> {
-        self.step(|db, _| {
+        self.step(|db, t| {
+            let me = t.me.member.device.0;
             for (m, seq) in p.messages.0.iter().zip(&r.seqs.0) {
-                db.execute("UPDATE message SET seq = ?1 WHERE grp = ?2 AND id = ?3", params![seq, p.group.0, m.id])?;
+                db.execute(
+                    "UPDATE message SET seq = ?1 WHERE grp = ?2 AND id = ?3 AND device = ?4",
+                    params![seq, p.group.0, m.id, me],
+                )?;
                 db.execute("DELETE FROM outbox WHERE id = ?1", [&m.id])?;
             }
             match (&r.stopped, p.messages.0.get(r.seqs.0.len())) {

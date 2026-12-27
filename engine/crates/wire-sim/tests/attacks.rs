@@ -208,6 +208,37 @@ fn a_broken_change_is_overcome() {
     assert_eq!(a.fingerprint(g).unwrap(), b.fingerprint(g).unwrap());
 }
 
+/// Somebody lets a device in and writes to it, and the news of it gets lost. The device, which was coming in by itself,
+/// is sent to its welcome: coming in later would skip what was written.
+#[test]
+fn a_device_does_not_skip_its_own_welcome() {
+    let mut s = Server::default();
+    let (mut a, mut b) = (engine(1), engine(2));
+    s.honest(&mut [&mut a, &mut b]);
+    let g = a.open_dm(b.me().account).unwrap();
+    // The chat exists and nobody has let `b` in. It looks at how to come in…
+    let create = a.next_request(NOW).unwrap().unwrap_or(Request::ListGroups);
+    assert!(matches!(create, Request::CreateGroup(_)));
+    let answer = s.ask(a.me().device, create.clone());
+    a.handle(&create, answer, NOW).unwrap();
+    b.heard(&Push::Group(GroupHead { group: g, last_seq: 0 })).unwrap();
+    let list = b.next_request(NOW).unwrap().unwrap();
+    let answer = s.ask(b.me().device, list.clone());
+    b.handle(&list, answer, NOW).unwrap();
+    // …and meanwhile `a` lets it in and writes. Nobody tells `b`.
+    a.send(g, 1, b"for you", NOW).unwrap();
+    while let Some(r) = a.next_request(NOW).unwrap() {
+        let answer = s.ask(a.me().device, r.clone());
+        a.handle(&r, answer, NOW).unwrap();
+    }
+    while let Some(r) = b.next_request(NOW).unwrap() {
+        let answer = s.ask(b.me().device, r.clone());
+        b.handle(&r, answer, NOW).unwrap();
+    }
+    assert_eq!(texts(&b, g), ["for you"]);
+    assert_eq!(troubles(&b), [""; 0]);
+}
+
 /// W14: somebody puts back an old copy of the database. Going on from it would close two texts with the same key.
 #[test]
 fn an_old_copy_of_the_database_is_noticed() {
@@ -298,7 +329,14 @@ fn a_stranger_let_in_by_the_server_stops_everybody() {
 
     let at = s.db.log_of(g).last().unwrap().1.seq + 1;
     let mut inject = on_entries(|e| {
-        e.push(Entry { seq: at, accepted_at: NOW, is_commit: true, id: [1; 16], bytes: Blob(commit.clone()) })
+        e.push(Entry {
+            seq: at,
+            accepted_at: NOW,
+            is_commit: true,
+            yours: false,
+            id: [1; 16],
+            bytes: Blob(commit.clone()),
+        })
     });
     for e in [&mut a, &mut b] {
         e.heard(&Push::Group(GroupHead { group: g, last_seq: at })).unwrap();
@@ -346,6 +384,110 @@ fn nobody_can_ask_who_talks_to_whom() {
         let (x, y) = (s.ask(c.me().device, real), s.ask(c.me().device, unreal));
         assert_eq!(x, Response::Refused(Refusal::NotFound));
         assert_eq!(x, y);
+    }
+}
+
+/// Two new devices of one person at the same moment: both sign that they are the second. One of them signs again, and
+/// nothing that it had is lost.
+#[test]
+fn two_new_devices_at_once() {
+    let mut s = Server::default();
+    let first = engine(1);
+    let chain = |s: &mut Server, e: &Engine| match s.ask(e.me().device, Request::GetChain(e.me().account)) {
+        Response::Chain(c) => c.0,
+        _ => panic!(),
+    };
+    let mut first = first;
+    s.honest(&mut [&mut first]);
+    let known = chain(&mut s, &first);
+    let second = |seed: u64, known: &[SignedStatement]| {
+        let setup = Setup::open(Connection::open_in_memory().unwrap(), randomness(seed)).unwrap();
+        let st = setup.statement(address_of(account(1).verifying_key()), known, NOW).unwrap();
+        setup.admit(&[known, &[sign(&account(1), st)]].concat()).unwrap()
+    };
+    let (mut b, mut c) = (second(11, &known), second(12, &known));
+    s.honest(&mut [&mut b, &mut c]);
+    assert!(!b.must_sign_again() && c.must_sign_again());
+    let id = c.me().device;
+    let known = chain(&mut s, &b);
+    let setup = c.start_over();
+    let st = setup.statement(address_of(account(1).verifying_key()), &known, NOW).unwrap();
+    let mut c = setup.admit(&[known.as_slice(), &[sign(&account(1), st)]].concat()).unwrap();
+    s.honest(&mut [&mut c]);
+    assert!(!c.must_sign_again() && c.me().device == id);
+    assert!(matches!(s.ask(id, Request::ListGroups), Response::Groups(_)));
+}
+
+/// Three people in a group, with a word from each.
+fn three(s: &mut Server) -> (Engine, Engine, Engine, GroupId) {
+    let (mut a, mut b, mut c) = (engine(1), engine(2), engine(3));
+    s.honest(&mut [&mut a, &mut b, &mut c]);
+    let g = a.open_channel().unwrap();
+    s.honest(&mut [&mut a]);
+    a.add(g, b.me().account).unwrap();
+    a.add(g, c.me().account).unwrap();
+    s.honest(&mut [&mut a, &mut b, &mut c]);
+    for (e, text) in [(&mut a, b"a"), (&mut b, b"b"), (&mut c, b"c")] {
+        e.send(g, 1, text, NOW).unwrap();
+    }
+    s.honest(&mut [&mut a, &mut b, &mut c]);
+    assert_eq!(texts(&b, g).len(), 3);
+    (a, b, c, g)
+}
+/// The next sending of a device, which stays unanswered: the program can ask for it again.
+fn on_its_way(s: &mut Server, e: &mut Engine) -> Publish {
+    loop {
+        match e.next_request(NOW).unwrap().unwrap() {
+            Request::Publish(p) => return p,
+            r => {
+                let answer = s.ask(e.me().device, r.clone());
+                e.handle(&r, answer, NOW).unwrap();
+            }
+        }
+    }
+}
+
+/// Plan v2, 6.3: the server tells somebody in the group the name of a message that is on its way, and they send another
+/// first with that same name. The real one arrives all the same.
+#[test]
+fn a_name_taken_by_somebody_else_silences_nobody() {
+    let mut s = Server::default();
+    let (mut a, mut thief, mut c, g) = three(&mut s);
+    a.send(g, 1, b"the real one", NOW).unwrap();
+    let real = on_its_way(&mut s, &mut a).messages.0.remove(0);
+    thief.send(g, 1, b"noise", NOW).unwrap();
+    let noise = on_its_way(&mut s, &mut thief).messages.0.remove(0);
+    let stolen = Publish { group: g, messages: List(vec![Sealed { id: real.id, bytes: noise.bytes }]) };
+    let r = s.ask(thief.me().device, Request::Publish(stolen));
+    assert!(matches!(r, Response::Published(_)), "{r:?}");
+    s.honest(&mut [&mut a, &mut c]);
+    for e in [&a, &c] {
+        assert_eq!(texts(e, g).iter().filter(|t| *t == "the real one").count(), 1);
+        assert_eq!(troubles(e), ["an envelope with another name inside"]);
+    }
+}
+
+/// Who sends an envelope is closed with a key that the whole group has. Somebody sends again what another wrote, with a
+/// new name or with the same one: its author must not take its own memory for an old copy, and leave.
+#[test]
+fn nobody_puts_another_out_with_a_copy_of_their_words() {
+    let mut s = Server::default();
+    let (mut a, mut victim, mut thief, g) = three(&mut s);
+    victim.send(g, 1, b"said once", NOW).unwrap();
+    s.honest(&mut [&mut victim, &mut a, &mut thief]);
+    let said = s.db.log_of(g).last().unwrap().1.clone();
+    for id in [[9; 16], said.id] {
+        let copy = Sealed { id, bytes: Blob(said.bytes.0.clone()) };
+        let r = s.ask(thief.me().device, Request::Publish(Publish { group: g, messages: List(vec![copy]) }));
+        assert!(matches!(r, Response::Published(_)), "{r:?}");
+    }
+    a.send(g, 1, b"after", NOW).unwrap();
+    s.honest(&mut [&mut a, &mut victim]);
+    assert_eq!(state(&victim, g), State::Active);
+    assert_eq!(troubles(&victim), ["somebody else sent this in the name of this device"; 2]);
+    for e in [&a, &victim] {
+        assert_eq!(texts(e, g).iter().filter(|t| *t == "said once").count(), 1);
+        assert_eq!(texts(e, g).last().unwrap(), "after");
     }
 }
 

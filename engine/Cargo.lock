@@ -3132,6 +3132,7 @@ dependencies = [
  "wire-core",
  "wire-server",
  "wire-types",
+ "zeroize",
 ]
 
 [[package]]

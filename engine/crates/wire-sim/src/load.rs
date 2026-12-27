@@ -119,7 +119,7 @@ async fn talk(
                 match read(m)? {
                     FromServer::Answer(a) => if let Some((k, r, _)) = waiting.take() {
                         if a.n != k { return Err("an answer to something else".into()) }
-                        let before = if matches!(r, Request::Fetch(_)) { e.messages(dm, None, 1)?.last().and_then(|m| m.seq) } else { None };
+                        let before = e.messages(dm, None, 40)?.iter().filter_map(|m| m.seq).max();
                         if matches!(a.response, Response::Refused(Refusal::Busy | Refusal::TooMany)) { tokio::time::sleep(Duration::from_millis(50)).await }
                         e.handle(&r, a.response, now())?;
                         if let Request::Fetch(_) = r {
@@ -176,10 +176,9 @@ async fn main() {
     let salt = now();
     let engines: Vec<Engine> = (0..all)
         .map(|i| {
-            let key = AccountKey::from_slice(&std::array::from_fn::<u8, 32, _>(|b| {
-                (Rng::new(salt + i as u64).draw() >> (b % 8)) as u8 | 1
-            }))
-            .unwrap();
+            let mut k = [0; 32];
+            randomness(salt.wrapping_mul(17) + i as u64)(&mut k);
+            let key = AccountKey::from_slice(&k).unwrap();
             let setup =
                 Setup::open(Connection::open_in_memory().unwrap(), randomness(salt.wrapping_mul(31) + i as u64))
                     .unwrap();
