@@ -50,9 +50,13 @@ pub trait Tx {
 
     /// Nobody else changes this group until the transaction ends. That is what puts its log in order.
     fn lock_group(&mut self, id: GroupId) -> Stored<Option<GroupRow>>;
+    /// The same without the tree and the way in, which are large and which a message has no use for: they come empty.
+    fn lock_head(&mut self, id: GroupId) -> Stored<Option<GroupRow>>;
     /// False if somebody opened it first.
     fn insert_group(&mut self, row: &GroupRow) -> Stored<bool>;
     fn update_group(&mut self, row: &GroupRow) -> Stored<()>;
+    /// Only the number of the last entry: writing a message does not rewrite the tree.
+    fn count_entries(&mut self, row: &GroupRow) -> Stored<()>;
     fn append(&mut self, group: GroupId, by: DeviceId, entry: &Entry) -> Stored<()>;
     fn find(&mut self, group: GroupId, id: MessageId) -> Stored<Option<(u64, DeviceId)>>;
     fn read(&mut self, group: GroupId, after: u64, until: u64, limit: usize) -> Stored<Vec<Entry>>;
@@ -63,6 +67,7 @@ pub trait Tx {
     /// People who belong to a group, whatever their devices.
     fn add_person(&mut self, group: GroupId, account: AccountId) -> Stored<()>;
     fn remove_person(&mut self, group: GroupId, account: AccountId) -> Stored<()>;
+    fn belongs(&mut self, account: AccountId, group: GroupId) -> Stored<bool>;
     fn groups_of(&mut self, account: AccountId) -> Stored<Vec<GroupHead>>;
     /// Accounts with a device still in the group that no longer speaks for them.
     fn gone(&mut self, group: GroupId) -> Stored<Vec<AccountId>>;

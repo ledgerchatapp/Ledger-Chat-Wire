@@ -1,7 +1,27 @@
+//! With the feature `postgres` and `WIRE_DATABASE_URL`, each seed runs on its own schema of a real PostgreSQL.
+//!
 //! `wire-sim [first seed] [how many] [steps]`: stops at the first seed that breaks a law, and says which.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
-use wire_sim::{run, Counts};
+use wire_sim::Counts;
+
+#[cfg(not(feature = "postgres"))]
+use wire_sim::run;
+
+#[cfg(feature = "postgres")]
+fn run(seed: u64, steps: usize) -> Result<Counts, String> {
+    let url = std::env::var("WIRE_DATABASE_URL").map_err(|_| "WIRE_DATABASE_URL is not set")?;
+    let schema = format!("sim_{}_{seed}", std::process::id());
+    let mut c = postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string())?;
+    c.batch_execute(&format!("CREATE SCHEMA {schema}")).map_err(|e| e.to_string())?;
+    let mut db =
+        wire_server::pg::connect(&format!("{url} options='-c search_path={schema}'")).map_err(|e| format!("{e:?}"))?;
+    // The simulated clock goes on for a few years.
+    db.batch_execute("CREATE TABLE entry_all PARTITION OF entry DEFAULT").map_err(|e| e.to_string())?;
+    let done = wire_sim::run_on(seed, steps, wire_sim::Store::Pg(Box::new(db)));
+    c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE")).map_err(|e| e.to_string())?;
+    done
+}
 
 fn main() {
     let arg = |n: usize, d: u64| std::env::args().nth(n).and_then(|a| a.parse().ok()).unwrap_or(d);

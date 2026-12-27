@@ -9,7 +9,7 @@ use k256::ecdsa::SigningKey as AccountKey;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 use wire_core::{Engine, Setup, State};
-use wire_server::{mem::MemDb, store::Tx, Service};
+use wire_server::{mem::MemDb, store::Tx, Notice, Service};
 use wire_types::*;
 
 pub struct Rng(u64);
@@ -17,17 +17,17 @@ impl Rng {
     pub fn new(seed: u64) -> Self {
         Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5851_f42d_4c95_7f2d)
     }
-    pub fn next(&mut self) -> u64 {
+    pub fn draw(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
     pub fn below(&mut self, n: usize) -> usize {
-        (self.next() % n.max(1) as u64) as usize
+        (self.draw() % n.max(1) as u64) as usize
     }
     pub fn chance(&mut self, percent: u64) -> bool {
-        self.next() % 100 < percent
+        self.draw() % 100 < percent
     }
     fn pick<T: Clone>(&mut self, all: &[T]) -> Option<T> {
         all.get(self.below(all.len())).cloned()
@@ -93,11 +93,48 @@ impl std::ops::AddAssign for Counts {
     }
 }
 
+/// Where the service keeps things: in memory, or in a real PostgreSQL.
+pub enum Store {
+    Mem(Box<MemDb>),
+    #[cfg(feature = "postgres")]
+    Pg(Box<postgres::Client>),
+}
+impl Store {
+    /// One request in one transaction, as in production: what is refused leaves nothing behind.
+    fn serve(
+        &mut self,
+        s: &Service,
+        device: DeviceId,
+        r: Request,
+        now: u64,
+    ) -> Result<(Response, Vec<Notice>), Broken> {
+        match self {
+            Self::Mem(db) => s.handle(db.as_mut(), device, r, now).map_err(|e| format!("{e:?}")),
+            #[cfg(feature = "postgres")]
+            Self::Pg(c) => {
+                let mut tx = wire_server::pg::PgTx(c.transaction().map_err(|e| e.to_string())?);
+                let done = s.handle(&mut tx, device, r, now).map_err(|e| format!("{e:?}"))?;
+                if matches!(done.0, Response::Refused(_)) { tx.0.rollback() } else { tx.0.commit() }
+                    .map_err(|e| e.to_string())?;
+                Ok(done)
+            }
+        }
+    }
+    fn look<T>(&mut self, f: impl FnOnce(&mut dyn Tx) -> wire_server::store::Stored<T>) -> T {
+        match self {
+            Self::Mem(db) => f(db.as_mut()).unwrap(),
+            #[cfg(feature = "postgres")]
+            Self::Pg(c) => f(&mut wire_server::pg::PgTx(c.transaction().unwrap())).unwrap(),
+        }
+    }
+}
+
 pub struct World {
     rng: Rng,
     now: u64,
     service: Service,
-    db: MemDb,
+    db: Store,
+    groups: BTreeSet<GroupId>,
     people: Vec<Person>,
     devices: Vec<Device>,
     net: Vec<Packet>,
@@ -107,26 +144,26 @@ pub struct World {
     pub counts: Counts,
 }
 
-fn sign(key: &AccountKey, statement: Statement) -> SignedStatement {
+pub fn sign(key: &AccountKey, statement: Statement) -> SignedStatement {
     let (sig, id) = key.sign_prehash_recoverable(&personal_hash(&statement.text()));
     let mut signature = [27 + id.to_byte(); 65];
     signature[..64].copy_from_slice(&sig.to_bytes());
     SignedStatement { statement, signature }
 }
-fn randomness(seed: u64) -> impl FnMut(&mut [u8]) + Send + 'static {
+pub fn randomness(seed: u64) -> impl FnMut(&mut [u8]) + Send + 'static {
     let mut r = Rng::new(seed);
-    move |out| out.iter_mut().for_each(|b| *b = r.next() as u8)
+    move |out| out.iter_mut().for_each(|b| *b = r.draw() as u8)
 }
 
 pub type Broken = String;
 
 impl World {
-    pub fn new(seed: u64, people: usize) -> Self {
+    pub fn new(seed: u64, people: usize, db: Store) -> Self {
         let mut rng = Rng::new(seed);
         let people = (0..people)
             .map(|n| {
                 let mut k = [n as u8 + 1; 32];
-                k[..8].copy_from_slice(&rng.next().to_be_bytes());
+                k[..8].copy_from_slice(&rng.draw().to_be_bytes());
                 let key = AccountKey::from_slice(&k).unwrap();
                 Person { id: AccountId::of(&address_of(key.verifying_key())), key, chain: Vec::new() }
             })
@@ -135,7 +172,8 @@ impl World {
             rng,
             now: 1_800_000_000_000,
             service: Service::default(),
-            db: MemDb::default(),
+            db,
+            groups: BTreeSet::new(),
             people,
             devices: Vec::new(),
             net: Vec::new(),
@@ -147,7 +185,7 @@ impl World {
     }
 
     pub fn new_device(&mut self, person: usize) {
-        let seed = self.rng.next();
+        let seed = self.rng.draw();
         let setup = Setup::open(Connection::open_in_memory().unwrap(), randomness(seed)).unwrap();
         let p = &mut self.people[person];
         let Ok(st) = setup.statement(address_of(p.key.verifying_key()), &p.chain, self.now) else { return };
@@ -194,11 +232,10 @@ impl World {
             self.devices.iter().find(|x| x.person == person && !x.revoked && x.id != self.devices[d].id).unwrap().id;
         // The chain that the server has may be behind: the device that says it sends all of it first.
         let all = Request::Register(Register { chain: List(p.chain.clone()) });
-        if !matches!(self.service.handle(&mut self.db, by, all, self.now), Ok((Response::Done, _))) {
+        if !matches!(self.db.serve(&self.service, by, all, self.now), Ok((Response::Done, _))) {
             return;
         }
-        let (r, notices) =
-            self.service.handle(&mut self.db, by, Request::AppendStatement(s.clone()), self.now).unwrap();
+        let (r, notices) = self.db.serve(&self.service, by, Request::AppendStatement(s.clone()), self.now).unwrap();
         assert_eq!(r, Response::Done);
         p.chain.push(s);
         self.devices[d].revoked = true;
@@ -220,7 +257,12 @@ impl World {
     /// dies or goes on.
     fn with<T>(&mut self, d: usize, danger: u64, f: impl FnOnce(&mut Engine) -> wire_core::Res<T>) -> Option<T> {
         let fails = self.rng.chance(danger);
-        let after = 1 + self.rng.next() % if self.rng.chance(50) { 40 } else { 3_000 };
+        // Where it stops: anywhere, as often near the beginning as near the end. SQLite looks up a few times in each
+        // statement, so a step has from a handful of places to several hundred.
+        let reach = [8, 40, 160, 640][self.rng.below(4)];
+        let after = 1 + self.rng.draw() % reach;
+        // Or at the very end, when everything is written and only the last word is missing.
+        let at_the_end = self.rng.chance(20);
         let dies = self.rng.chance(60);
         let dev = &mut self.devices[d];
         let mut engine = dev.engine.take()?;
@@ -230,10 +272,15 @@ impl World {
                 left = left.saturating_sub(1);
                 left == 0
             };
-            engine.disk().progress_handler(1, Some(stop)).unwrap();
+            if at_the_end {
+                engine.disk().commit_hook(Some(|| true)).unwrap();
+            } else {
+                engine.disk().progress_handler(1, Some(stop)).unwrap();
+            }
         }
         let done = f(&mut engine);
         engine.disk().progress_handler(0, None::<fn() -> bool>).unwrap();
+        engine.disk().commit_hook(None::<fn() -> bool>).unwrap();
         let trouble = done.is_err();
         if fails && (trouble || dies) {
             if dies {
@@ -282,9 +329,11 @@ impl World {
                 }
             }
         }
-        let (answer, notices) =
-            self.service.handle(&mut self.db, self.devices[d].id, r.clone(), self.now).map_err(|e| format!("{e:?}"))?;
+        let (answer, notices) = self.db.serve(&self.service, self.devices[d].id, r.clone(), self.now)?;
         let answer = Response::from_bytes(&answer.to_bytes()).expect("an answer that cannot be read");
+        if let (Request::CreateGroup(c), Response::Accepted(_)) = (&r, &answer) {
+            self.groups.insert(c.group);
+        }
         self.tell(notices);
         self.net.push(Packet::Answer(d, n, r, answer));
         Ok(())
@@ -316,7 +365,7 @@ impl World {
         let all = self.groups_of(d);
         let Some(g) = self.rng.pick(&all) else { return };
         let long = self.rng.chance(5);
-        let body: Vec<u8> = (0..if long { 5_000 } else { 12 }).map(|_| self.rng.next() as u8).collect();
+        let body: Vec<u8> = (0..if long { 5_000 } else { 12 }).map(|_| self.rng.draw() as u8).collect();
         let now = self.clock(d);
         // If the disk failed the person sees that it was not kept, so it does not count as written.
         if let Some(id) = self.with(d, 10, |e| e.send(g, 1, &body, now)) {
@@ -398,7 +447,7 @@ impl World {
         if !self.owns(d, g) || self.devices[who].revoked || self.devices[who].person == self.devices[d].person {
             return;
         }
-        let link = SigningKey::from_bytes(&std::array::from_fn(|_| self.rng.next() as u8));
+        let link = SigningKey::from_bytes(&std::array::from_fn(|_| self.rng.draw() as u8));
         let until = self.now / 1000 + 86_400 * 365;
         let Some(i) = self.with(d, 0, |e| e.invite(g, Audience::Link(link.verifying_key().to_bytes()), until)) else {
             return;
@@ -412,16 +461,16 @@ impl World {
 
     /// One step of a bad day.
     pub fn storm(&mut self) -> Result<(), Broken> {
-        self.now += self.rng.next() % 400;
+        self.now += self.rng.draw() % 400;
         match self.rng.below(100) {
             0..=17 => self.live(),
             18..=52 => {
                 let d = self.rng.below(self.devices.len());
-                self.ask(d, 4);
+                self.ask(d, 10);
             }
             53..=88 if !self.net.is_empty() => {
                 let at = self.rng.below(self.net.len());
-                self.deliver(at, 6)?;
+                self.deliver(at, 25)?;
             }
             89..=91 if !self.net.is_empty() => {
                 let at = self.rng.below(self.net.len());
@@ -449,7 +498,7 @@ impl World {
                 self.devices[d].online = !self.devices[d].online;
                 self.connect(d);
             }
-            _ => self.now += self.rng.next() % if self.rng.chance(10) { 86_400_000 * 3 } else { 120_000 },
+            _ => self.now += self.rng.draw() % if self.rng.chance(10) { 86_400_000 * 3 } else { 120_000 },
         }
         Ok(())
     }
@@ -494,8 +543,13 @@ impl World {
 
     /// The laws of docs/protocol/WIRE_SPEC.md §9.
     pub fn check(&mut self) -> Result<(), Broken> {
-        for g in self.db.group_ids() {
-            let log = self.db.log_of(g);
+        for g in self.groups.clone() {
+            let log = self.db.look(|t| {
+                let all = t.read(g, 0, u64::MAX, usize::MAX >> 1)?;
+                all.into_iter()
+                    .map(|e| Ok((t.find(g, e.id)?.map(|f| f.1).unwrap_or(DeviceId([0; 32])), e)))
+                    .collect::<Result<Vec<_>, _>>()
+            });
             for (n, (_, e)) in log.iter().enumerate() {
                 if e.seq != n as u64 + 1 {
                     return Err("L5: the log has a hole".into());
@@ -506,14 +560,14 @@ impl World {
                 return Err(format!("L5: two commits for one epoch in {g:?}: {commits:?}"));
             }
             self.counts.commits += commits.len() as u64;
-            let row = self.db.lock_group(g).unwrap().unwrap();
+            let row = self.db.look(|t| t.lock_group(g)).unwrap();
             let mut prints = BTreeSet::new();
-            for s in self.db.seats(g).unwrap() {
+            for s in self.db.look(|t| t.seats(g)) {
                 let Some(d) = self.devices.iter().position(|d| d.id == s.device) else {
                     return Err("L11: a device from nowhere".into());
                 };
                 if s.until.is_none() && self.devices[d].revoked {
-                    let seats = self.db.seats(g).unwrap();
+                    let seats = self.db.look(|t| t.seats(g));
                     let who: Vec<_> = self
                         .devices
                         .iter()
@@ -629,7 +683,7 @@ impl World {
                 return Err("L9: a message that was written is nowhere".into());
             };
             let chat = d.engine.as_ref().unwrap().chats().unwrap().into_iter().find(|c| c.group == *g).unwrap();
-            let alone = self.db.seats(*g).unwrap().iter().filter(|s| s.until.is_none()).count() < 2;
+            let alone = self.db.look(|t| t.seats(*g)).iter().filter(|s| s.until.is_none()).count() < 2;
             if m.seq.is_none() && !m.failed && chat.state == State::Active && !d.revoked && !alone {
                 return Err(format!("L9: a message is still waiting in {g:?} with everybody there"));
             }
@@ -640,10 +694,10 @@ impl World {
         // Every device of a person is in every group of that person, with nobody's help.
         for d in self.devices.iter().filter(|d| !d.revoked) {
             let me = self.people[d.person].id;
-            for h in self.db.groups_of(me).unwrap() {
+            for h in self.db.look(|t| t.groups_of(me)) {
                 let gone = self.truth.left.get(&h.group).is_some_and(|l| l.contains(&me))
                     || self.truth.banned.get(&h.group).is_some_and(|l| l.contains(&me));
-                let seat = self.db.seat(h.group, d.id).unwrap();
+                let seat = self.db.look(|t| t.seat(h.group, d.id));
                 if !gone && !seat.is_some_and(|s| s.until.is_none()) {
                     let e = d.engine.as_ref().unwrap();
                     return Err(format!(
@@ -681,9 +735,12 @@ fn epoch_of(bytes: &[u8]) -> u64 {
 
 /// A whole run.
 pub fn run(seed: u64, steps: usize) -> Result<Counts, Broken> {
+    run_on(seed, steps, Store::Mem(Box::default()))
+}
+pub fn run_on(seed: u64, steps: usize, db: Store) -> Result<Counts, Broken> {
     let mut rng = Rng::new(seed ^ 0xabcd);
     let people = 2 + rng.below(3);
-    let mut w = World::new(seed, people);
+    let mut w = World::new(seed, people, db);
     for p in 0..people {
         w.new_device(p);
     }

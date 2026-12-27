@@ -5,7 +5,7 @@ use crate::{Error, Res};
 use ed25519_dalek::SigningKey;
 use openmls_rust_crypto::RustCrypto;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use wire_policy::{Deny, GroupPolicy, Kind, Member};
 use wire_types::*;
 
@@ -535,7 +535,10 @@ impl Engine {
                 Ok(Vec::new())
             }
         })?;
-        Ok((!sealed.is_empty()).then(|| Request::Publish(Publish { group: g, messages: List(sealed) })))
+        if sealed.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Request::Publish(Publish { group: g, messages: List(sealed) })))
     }
 
     // ---- What the server answers ----------------------------------------------------------------------------------
@@ -606,10 +609,8 @@ impl Engine {
 
     fn welcomes(&mut self, all: &[Welcome]) -> Res<()> {
         for w in all {
-            // While its own commit to come in is on the way, nobody knows yet whether it is in the log. If it is, this
-            // welcome is for a place that it already left.
-            let known = db::group(clean(&self.db)?, w.group)?
-                .is_some_and(|r| r.state == State::Joining || (r.state == State::Active && r.cursor >= w.seq));
+            let known =
+                db::group(clean(&self.db)?, w.group)?.is_some_and(|r| r.state == State::Active && r.cursor >= w.seq);
             let came_in = known
                 || match self.step(|db, t| {
                     t.welcomed(db, w)?;

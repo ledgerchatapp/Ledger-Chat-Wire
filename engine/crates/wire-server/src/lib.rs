@@ -4,7 +4,11 @@
 //! This file has no network and no database in it: it works on a [`store::Tx`], so the simulator runs exactly what
 //! production runs.
 
+#[cfg(feature = "server")]
+pub mod gate;
 pub mod mem;
+#[cfg(feature = "postgres")]
+pub mod pg;
 pub mod store;
 
 use openmls::prelude::{tls_codec::DeserializeBytes, tls_codec::Serialize, *};
@@ -56,7 +60,7 @@ impl Service {
     /// One request. On `Err` the caller undoes the transaction; a refusal changes nothing either.
     pub fn handle(
         &self,
-        tx: &mut impl Tx,
+        tx: &mut dyn Tx,
         device: DeviceId,
         r: Request,
         now_ms: u64,
@@ -71,7 +75,7 @@ impl Service {
 
     fn answer(
         &self,
-        tx: &mut impl Tx,
+        tx: &mut dyn Tx,
         device: DeviceId,
         r: Request,
         now_ms: u64,
@@ -116,7 +120,7 @@ impl Service {
                 Response::Groups(List(all))
             }
             Request::GetJoinInfo(group) => {
-                let row = self.visible(tx, group, me)?;
+                let row = self.visible(tx, group, me, true)?;
                 Response::JoinInfo(JoinInfo { group, group_info: Blob(row.group_info), tree: Blob(row.tree) })
             }
             Request::FetchWelcomes(after) => Response::Welcomes(List(tx.welcomes(device, after, 16)?)),
@@ -136,7 +140,7 @@ impl Service {
         })
     }
 
-    fn register(&self, tx: &mut impl Tx, device: DeviceId, chain: &[SignedStatement]) -> Done<Response> {
+    fn register(&self, tx: &mut dyn Tx, device: DeviceId, chain: &[SignedStatement]) -> Done<Response> {
         let account = chain.first().ok_or(Refusal::Malformed)?.account();
         tx.lock_chain(account)?;
         let known = tx.chain(account)?;
@@ -161,7 +165,7 @@ impl Service {
         Ok(Response::Done)
     }
 
-    fn add_key_packages(&self, tx: &mut impl Tx, me: Member, k: &KeyPackages, now_ms: u64) -> Done<Response> {
+    fn add_key_packages(&self, tx: &mut dyn Tx, me: Member, k: &KeyPackages, now_ms: u64) -> Done<Response> {
         let offered = k.one_use.0.iter().map(|b| (b, false)).chain(k.last_resort.iter().map(|b| (b, true)));
         for (bytes, last_resort) in offered {
             let parsed = KeyPackageIn::tls_deserialize_exact_bytes(&bytes.0).map_err(malformed)?;
@@ -179,9 +183,10 @@ impl Service {
 
     /// A group, for somebody who may know that it exists. The name of a private chat can be worked out from two
     /// addresses, so for a stranger it is not there: otherwise anybody could ask who talks to whom.
-    fn visible(&self, tx: &mut impl Tx, group: GroupId, me: Member) -> Done<GroupRow> {
-        let row = tx.lock_group(group)?.ok_or(Refusal::NotFound)?;
-        if row.by_name || tx.groups_of(me.account)?.iter().any(|g| g.group == group) {
+    fn visible(&self, tx: &mut dyn Tx, group: GroupId, me: Member, whole: bool) -> Done<GroupRow> {
+        let row = if whole { tx.lock_group(group)? } else { tx.lock_head(group)? };
+        let row = row.ok_or(Refusal::NotFound)?;
+        if row.by_name || tx.belongs(me.account, group)? {
             Ok(row)
         } else {
             Err(Refusal::NotFound.into())
@@ -213,7 +218,7 @@ impl Service {
         Ok(Standing { group, policy, seats })
     }
 
-    fn create(&self, tx: &mut impl Tx, me: Member, c: &CreateGroup, notices: &mut Vec<Notice>) -> Done<Response> {
+    fn create(&self, tx: &mut dyn Tx, me: Member, c: &CreateGroup, notices: &mut Vec<Notice>) -> Done<Response> {
         let s = self.standing(c.group, &c.group_info.0, &c.tree.0)?;
         let alone = matches!(s.seats.as_slice(), [(_, m)] if *m == me);
         if !alone || s.group.group_context().epoch().as_u64() != 0 || !s.policy.is_owner(&me.account) {
@@ -255,13 +260,13 @@ impl Service {
 
     fn commit(
         &self,
-        tx: &mut impl Tx,
+        tx: &mut dyn Tx,
         me: Member,
         c: &Commit,
         now_ms: u64,
         notices: &mut Vec<Notice>,
     ) -> Done<Response> {
-        let mut row = self.visible(tx, c.group, me)?;
+        let mut row = self.visible(tx, c.group, me, true)?;
         if let Some((seq, by)) = tx.find(c.group, c.id)? {
             // The answer got lost the first time.
             return if by == me.device {
@@ -347,7 +352,7 @@ impl Service {
 
     fn seat_people(
         &self,
-        tx: &mut impl Tx,
+        tx: &mut dyn Tx,
         row: &GroupRow,
         policy: &GroupPolicy,
         change: &Change,
@@ -361,7 +366,10 @@ impl Service {
                 notices.push((m.device, Push::Group(GroupHead { group: row.id, last_seq: row.last_seq })));
             }
         }
-        for m in &change.added {
+        // Always in the same order, so that two commits that let in the same devices never wait for each other.
+        let mut added = change.added.clone();
+        added.sort();
+        for m in &added {
             // Who comes back without having left keeps what was already theirs.
             let seated = tx.seat(row.id, m.device)?.filter(|s| s.until.is_none_or(|u| u == row.last_seq));
             let from = seated.map_or(row.last_seq - 1, |s| s.from);
@@ -391,13 +399,13 @@ impl Service {
 
     fn publish(
         &self,
-        tx: &mut impl Tx,
+        tx: &mut dyn Tx,
         me: Member,
         p: Publish,
         now_ms: u64,
         notices: &mut Vec<Notice>,
     ) -> Done<Response> {
-        let mut row = self.visible(tx, p.group, me)?;
+        let mut row = self.visible(tx, p.group, me, false)?;
         if !tx.seat(p.group, me.device)?.is_some_and(|s| s.until.is_none()) {
             return Err(Refusal::NotFound.into());
         }
@@ -425,7 +433,7 @@ impl Service {
             tx.append(p.group, me.device, &entry)?;
         }
         if row.last_seq > before {
-            tx.update_group(&row)?;
+            tx.count_entries(&row)?;
             tell(tx, &row, me.device, notices)?;
         }
         Ok(Response::Published(Published { group: p.group, seqs: List(seqs), stopped }))
@@ -448,7 +456,7 @@ fn check_sealed(row: &GroupRow, bytes: &[u8]) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn tell(tx: &mut impl Tx, row: &GroupRow, except: DeviceId, notices: &mut Vec<Notice>) -> Done<()> {
+fn tell(tx: &mut dyn Tx, row: &GroupRow, except: DeviceId, notices: &mut Vec<Notice>) -> Done<()> {
     let head = GroupHead { group: row.id, last_seq: row.last_seq };
     let seats = tx.seats(row.id)?;
     let to = seats.iter().filter(|s| s.until.is_none() && s.device != except);

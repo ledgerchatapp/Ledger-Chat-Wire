@@ -25,7 +25,6 @@ sha2 = "=0.11.3"
 sha3 = "=0.12.0"
 wire-types = { path = "crates/wire-types" }
 wire-core = { path = "crates/wire-core" }
-wire-sim = { path = "crates/wire-sim" }
 wire-server = { path = "crates/wire-server", default-features = false }
 wire-policy = { path = "crates/wire-policy" }
 

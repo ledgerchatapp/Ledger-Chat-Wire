@@ -428,9 +428,11 @@ impl Tools {
                 LeafNodeLifetimePolicy::VerifyAt(e.accepted_at / 1000),
             ) {
                 Ok(p) => Some(p),
-                Err(ProcessMessageError::StorageError(e)) => return Err(Error::Db(e)),
-                Err(ProcessMessageError::LibraryError(e)) => return Err(mls(e)),
-                Err(_) => None,
+                Err(e) => match mls(&e) {
+                    why @ Error::Db(_) => return Err(why),
+                    why if matches!(e, ProcessMessageError::LibraryError(_)) => return Err(why),
+                    _ => None,
+                },
             },
             Err(_) => None,
         };
@@ -519,9 +521,11 @@ impl Tools {
         let Ok(message) = read else { return db::trouble(db, id, e.seq, "a message that cannot be read") };
         let processed = match g.process_message(&p, message) {
             Ok(p) => p,
-            Err(ProcessMessageError::StorageError(e)) => return Err(Error::Db(e)),
-            Err(ProcessMessageError::LibraryError(e)) => return Err(mls(e)),
-            Err(_) => return db::trouble(db, id, e.seq, "a message that could not be opened"),
+            Err(why) => match mls(&why) {
+                w @ Error::Db(_) => return Err(w),
+                w if matches!(why, ProcessMessageError::LibraryError(_)) => return Err(w),
+                _ => return db::trouble(db, id, e.seq, "a message that could not be opened"),
+            },
         };
         // OpenMLS has checked the signature against the leaf of that epoch, and that leaf was checked when it came in.
         let statement = BasicCredential::try_from(processed.credential().clone()).ok();

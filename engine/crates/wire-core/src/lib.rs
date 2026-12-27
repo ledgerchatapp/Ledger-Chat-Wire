@@ -43,7 +43,13 @@ impl From<wire_policy::Deny> for Error {
 pub type Res<T> = Result<T, Error>;
 
 /// The kind of the error and nothing of what was being read: errors end up in logs.
+///
+/// OpenMLS wraps the errors of the database in many different ones of its own. A full disk is not a group that does not
+/// hold: it has to be told apart, because the first is tried again for as long as it takes.
 pub(crate) fn mls(e: impl std::fmt::Debug) -> Error {
     let text = format!("{e:?}");
+    if text.contains("SqliteFailure(") {
+        return Error::Db(rusqlite::Error::InvalidQuery);
+    }
     Error::Mls(text.split(['"', '[', '{']).next().unwrap_or_default().chars().take(120).collect())
 }

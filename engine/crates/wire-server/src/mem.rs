@@ -68,6 +68,9 @@ impl Tx for MemDb {
     fn lock_group(&mut self, id: GroupId) -> Stored<Option<GroupRow>> {
         Ok(self.groups.get(&id).cloned())
     }
+    fn lock_head(&mut self, id: GroupId) -> Stored<Option<GroupRow>> {
+        Ok(self.groups.get(&id).map(|g| GroupRow { group_info: Vec::new(), tree: Vec::new(), ..g.clone() }))
+    }
     fn insert_group(&mut self, row: &GroupRow) -> Stored<bool> {
         if self.groups.contains_key(&row.id) {
             return Ok(false);
@@ -77,6 +80,12 @@ impl Tx for MemDb {
     }
     fn update_group(&mut self, row: &GroupRow) -> Stored<()> {
         self.groups.insert(row.id, row.clone());
+        Ok(())
+    }
+    fn count_entries(&mut self, row: &GroupRow) -> Stored<()> {
+        if let Some(g) = self.groups.get_mut(&row.id) {
+            g.last_seq = row.last_seq;
+        }
         Ok(())
     }
     fn append(&mut self, group: GroupId, by: DeviceId, entry: &Entry) -> Stored<()> {
@@ -111,6 +120,9 @@ impl Tx for MemDb {
     fn remove_person(&mut self, group: GroupId, account: AccountId) -> Stored<()> {
         self.people.remove(&(account, group));
         Ok(())
+    }
+    fn belongs(&mut self, account: AccountId, group: GroupId) -> Stored<bool> {
+        Ok(self.people.contains(&(account, group)))
     }
     fn groups_of(&mut self, account: AccountId) -> Stored<Vec<GroupHead>> {
         let all = (account, GroupId([0; 32]))..=(account, GroupId([255; 32]));
