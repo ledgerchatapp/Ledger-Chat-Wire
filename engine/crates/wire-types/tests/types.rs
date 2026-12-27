@@ -136,11 +136,13 @@ fn a_ticket_is_for_one_person_or_one_link() {
 #[test]
 fn bad_bytes_are_an_error() {
     let mut huge = vec![6]; // Commit
-    huge.extend([0; 32]);
+    huge.extend([0; 32]); // group
+    huge.extend([0; 16]); // id
     huge.extend(u32::MAX.to_be_bytes());
     assert_eq!(Request::from_bytes(&huge), Err(DecodeError::TooLong));
     let mut said = vec![6];
     said.extend([0; 32]);
+    said.extend([0; 16]);
     said.extend((1u32 << 20).to_be_bytes());
     assert_eq!(Request::from_bytes(&said), Err(DecodeError::Short));
     let mut extra = Request::ListGroups.to_bytes();
