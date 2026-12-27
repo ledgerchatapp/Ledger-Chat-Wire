@@ -202,7 +202,8 @@ impl Engine {
             let absent = self.step(|db, t| {
                 match db::group(db, g)?.map(|r| r.state) {
                     None => {
-                        t.open(db, &GroupPolicy::channel(me, nonce(&c.was)))?;
+                        // There, anybody who was in a group could let others in.
+                        t.open(db, &GroupPolicy { members_invite: true, ..GroupPolicy::channel(me, nonce(&c.was)) })?;
                         want(db, g, &Intent::Add(me), 0)?;
                     }
                     Some(State::Active) => {}

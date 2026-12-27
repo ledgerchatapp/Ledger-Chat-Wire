@@ -373,8 +373,12 @@ impl Engine {
         self.open(GroupId::own_devices(me), &GroupPolicy::own_devices(me), &[me])
     }
     pub fn open_channel(&mut self) -> Res<GroupId> {
+        self.open_channel_where(false)
+    }
+    /// The same, saying whether anybody who is in it can let others in, or only its admins.
+    pub fn open_channel_where(&mut self, members_invite: bool) -> Res<GroupId> {
         let me = self.me().account;
-        let policy = GroupPolicy::channel(me, self.tools.random());
+        let policy = GroupPolicy { members_invite, ..GroupPolicy::channel(me, self.tools.random()) };
         self.open(policy.group_id()?, &policy, &[me])
     }
     fn open(&mut self, id: GroupId, policy: &GroupPolicy, people: &[AccountId]) -> Res<GroupId> {

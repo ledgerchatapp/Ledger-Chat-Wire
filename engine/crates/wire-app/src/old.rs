@@ -25,7 +25,7 @@ fn chat(g: GroupId, c: &OldChat) -> Value {
         "id": hex(&g.0), "born": c.born, "peer": c.peer.map(|a| hex(&a.0)), "state": "old",
         "kind": if c.peer.is_some() { "private" } else { "group" },
         "name": say(&c.name), "description": say(&c.description), "image": say(&c.image),
-        "owner": c.owner.map(|a| hex(&a.0)), "admins": [], "announcements": false,
+        "owner": c.owner.map(|a| hex(&a.0)), "admins": [], "announcements": false, "membersInvite": true,
         // What this conversation was called there: the app may have it written somewhere.
         "was": [hex(&c.was)],
     })

@@ -69,6 +69,7 @@ impl App {
             "owner": c.policy.as_ref().and_then(|p| p.owners.0.first()).map(|a| hex(&a.0)),
             "admins": c.policy.as_ref().map(|p| p.admins.0.iter().map(|a| hex(&a.0)).collect::<Vec<_>>()),
             "announcements": c.policy.as_ref().is_some_and(|p| p.announcements),
+            "membersInvite": c.policy.as_ref().is_some_and(|p| p.members_invite),
         }))
     }
 
@@ -143,7 +144,7 @@ impl App {
             "openPrivate" => json!(hex(&e.open_dm(AccountId(bytes(at(a, "account"))?)).map_err(text)?.0)),
             "openGroup" => {
                 let people = accounts(a, "people")?;
-                let g = e.open_channel().map_err(text)?;
+                let g = e.open_channel_where(at(a, "membersInvite").as_bool().unwrap_or(false)).map_err(text)?;
                 for p in people.into_iter().filter(|p| *p != me) {
                     e.add(g, p).map_err(text)?;
                 }
@@ -173,11 +174,13 @@ impl App {
             "rules" => {
                 let admins = at(a, "admins").is_array().then(|| accounts(a, "admins")).transpose()?;
                 let only_admins = at(a, "announcements").as_bool();
+                let members_invite = at(a, "membersInvite").as_bool();
                 e.change_rules(group(a)?, |p| {
                     if let Some(all) = admins {
                         p.admins = List(all);
                     }
                     p.announcements = only_admins.unwrap_or(p.announcements);
+                    p.members_invite = members_invite.unwrap_or(p.members_invite);
                 })
                 .map_err(text)?;
                 Value::Null
