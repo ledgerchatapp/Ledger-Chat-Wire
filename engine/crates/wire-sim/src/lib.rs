@@ -536,10 +536,10 @@ impl World {
             return;
         };
         let ticket = Ticket::for_link(i, &link, self.devices[who].id);
-        if self.with(who, 20, |e| e.accept(&ticket)).is_some() {
-            let person = self.people[self.devices[who].person].id;
-            self.truth.invited.entry(g).or_default().insert(person);
-        }
+        // From here on they may come in, also if the device dies before it says that it kept the invitation.
+        let person = self.people[self.devices[who].person].id;
+        self.truth.invited.entry(g).or_default().insert(person);
+        self.with(who, 20, |e| e.accept(&ticket));
     }
 
     /// One step of a bad day.
@@ -703,7 +703,7 @@ impl World {
                     });
                     let channel = self.truth.invited.get(&g).is_some_and(|i| !i.contains(&s.account));
                     if banned || channel {
-                        return Err(format!("L11: somebody is in {g:?} who should not be"));
+                        return Err(format!("L11: device {d} is in {g:?} and should not be: put out {banned}, not invited {channel}, said on {said:?}"));
                     }
                 }
             }

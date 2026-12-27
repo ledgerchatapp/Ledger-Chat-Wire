@@ -43,6 +43,7 @@ pub(crate) fn prepare(db: &mut Connection) -> Res<()> {
     db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
     SqliteStorageProvider::<Cbor, _>::new(&mut *db).run_migrations().map_err(crate::mls)?;
     db.execute_batch(SCHEMA)?;
+    db.execute_batch(crate::old::SCHEMA)?;
     Ok(())
 }
 

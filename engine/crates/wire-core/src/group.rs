@@ -471,7 +471,8 @@ impl Tools {
                 Self::farewell(db, id, l)?;
             }
             db::drop_pending(db, id)?;
-            if matches!(what, Some(Intent::Add(_))) {
+            if let Some(Intent::Add(a)) = what {
+                Self::is_here(db, a)?;
                 extra::owe(db, id, now)?; // whoever lets somebody in tells them
             }
             return self.settle(db, id, !matches!(what, Some(Intent::Renew)));
@@ -523,7 +524,12 @@ impl Tools {
             return self.halt(db, id, e.seq, "a commit with another name inside");
         }
         let (only_keys, by_itself) = match change {
-            Ok(c) => (c.is_only_keys(), !c.added.is_empty() && matches!(sender, Sender::NewMemberCommit)),
+            Ok(c) => {
+                for m in &c.added {
+                    Self::is_here(db, m.account)?;
+                }
+                (c.is_only_keys(), !c.added.is_empty() && matches!(sender, Sender::NewMemberCommit))
+            }
             Err(why) => {
                 return self.halt(db, id, e.seq, &format!("a change that the rules of the group do not allow: {why}"))
             }
@@ -666,11 +672,29 @@ impl Tools {
         db::put_group(db, id, State::Wanted, 0)
     }
 
+    /// Somebody came into a group: whoever waits for them in another one does not have to wait any more.
+    fn is_here(db: &Connection, a: AccountId) -> Res<()> {
+        db.execute("UPDATE intent SET retry_at = 0 WHERE what = ?1", [Intent::Add(a).to_bytes()])?;
+        Ok(())
+    }
     /// Opens again a group that the server no longer has at all. Only its owner can, because the name says whose it is.
     /// False if this person is not.
     pub fn open_again(&mut self, db: &Connection, id: GroupId) -> Res<bool> {
         let me = self.me.member.account;
-        let Some(mut b) = Self::before(db, id)?.filter(|b| b.policy.is_owner(&me)) else { return Ok(false) };
+        let Some(mut b) = Self::before(db, id)? else {
+            // It was opened here and in another device at the same time, and the other one was first. Then the server went
+            // back to before both. This device never came into it, and knows what it was going to be.
+            let q = "SELECT policy FROM grp WHERE id = ?1";
+            let policy: Option<Vec<u8>> = db.query_row(q, [&id.0], |r| r.get(0)).optional()?.flatten();
+            let policy = policy.and_then(|p| GroupPolicy::from_bytes(&p).ok()).filter(|p| p.is_owner(&me));
+            let Some(policy) = policy else { return Ok(false) };
+            self.open(db, &policy)?;
+            policy.owners.0.iter().try_for_each(|a| want(db, id, &Intent::Add(*a), 0))?;
+            return Ok(true);
+        };
+        if !b.policy.is_owner(&me) {
+            return Ok(false);
+        }
         self.open(db, &b.policy)?;
         for a in b.people.0.iter().chain([&me]).filter(|a| !b.policy.banned.0.contains(a)) {
             want(db, id, &Intent::Add(*a), 0)?;

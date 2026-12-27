@@ -5,6 +5,7 @@
 //! runs in a worker (`wire-wasm`); in the tests and in the agent, as a program (`host.rs`).
 
 mod ask;
+mod old;
 
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -30,6 +31,9 @@ enum Link {
     On,
 }
 
+/// How often the owner of an old group looks whether somebody who was in it has come.
+const LOOK_FOR_THEM_MS: u64 = 3_600_000;
+
 pub struct App {
     address: Address,
     who: Who,
@@ -47,6 +51,9 @@ pub struct App {
     wants_in: bool,
     /// What a device that is not in has to tell the server: that others are out.
     errands: VecDeque<Request>,
+    /// The owner of old groups has to see whether those who were in them have come: now, or at some hour.
+    carry: bool,
+    carry_at: Option<u64>,
 }
 
 fn text(e: impl std::fmt::Display) -> Fail {
@@ -77,6 +84,8 @@ impl App {
             asked: None,
             notes: Vec::new(),
             out_of_account: false,
+            carry: false,
+            carry_at: None,
             idle: false,
             chain_asked: false,
             wants_in: false,
@@ -105,7 +114,7 @@ impl App {
     /// A socket is open, and this is the token that the web app gave for it.
     pub fn opened(&mut self, token: Vec<u8>) {
         self.closed();
-        (self.link, self.chain_asked) = (Link::Open(token), false);
+        (self.link, self.chain_asked, self.carry) = (Link::Open(token), false, true);
     }
     pub fn closed(&mut self) {
         (self.link, self.asked, self.idle) = (Link::Off, None, false);
@@ -194,8 +203,15 @@ impl App {
 
     /// What has to be sent now.
     pub fn outgoing(&mut self, now_ms: u64) -> Result<Vec<Vec<u8>>, Fail> {
+        self.look_at_news();
         if self.is_on() && self.asked.is_none() {
             let me = self.account();
+            let hour = self.carry || self.carry_at.is_some_and(|at| at <= now_ms);
+            if let (true, Who::In(e)) = (hour, &mut self.who) {
+                self.carry = false;
+                let waits = e.carry_groups(now_ms).map_err(text)?;
+                self.carry_at = waits.then_some(now_ms + LOOK_FOR_THEM_MS);
+            }
             let next = match &mut self.who {
                 Who::New(..) if !self.errands.is_empty() => self.errands.front().cloned(),
                 Who::New(..) if !self.chain_asked => {
@@ -222,7 +238,9 @@ impl App {
     /// When to ask for [`Self::outgoing`] again although nothing comes.
     pub fn wake_at(&self) -> Option<u64> {
         match &self.who {
-            Who::In(e) if self.is_on() && self.asked.is_none() => e.wake_at().ok().flatten(),
+            Who::In(e) if self.is_on() && self.asked.is_none() => {
+                e.wake_at().ok().flatten().into_iter().chain(self.carry_at).min()
+            }
             _ => None,
         }
     }
@@ -278,6 +296,12 @@ impl App {
     fn look_at_news(&mut self) {
         let Who::In(e) = &mut self.who else { return };
         for n in e.news() {
+            match n {
+                News::Person(a) => self.carry |= e.is_awaited(a).unwrap_or(false),
+                // Not being able to look now is not a failure: there will be another time.
+                News::Group(g) => drop(e.perhaps_came(g)),
+                _ => {}
+            }
             self.notes.push(match n {
                 News::Message(g, id) => json!({ "kind": "message", "group": hex(&g.0), "id": hex(&id) }),
                 News::Group(g) => json!({ "kind": "group", "group": hex(&g.0) }),

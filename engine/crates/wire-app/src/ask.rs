@@ -1,9 +1,9 @@
 //! What the app can ask. Names and numbers go in hexadecimal, texts as they are, and hours in milliseconds.
 
-use crate::{text, App, Fail, Who};
+use crate::{old, text, App, Fail, Who};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use wire_core::{Chat, Message, Query, State};
+use wire_core::{Chat, Message, OldChat, Query, State};
 use wire_policy::Kind;
 use wire_types::*;
 
@@ -11,22 +11,22 @@ use wire_types::*;
 const TEXT: u16 = 1;
 const MANY: u64 = 100_000;
 
-fn bytes<const N: usize>(v: &Value) -> Result<[u8; N], Fail> {
+pub(crate) fn bytes<const N: usize>(v: &Value) -> Result<[u8; N], Fail> {
     let s = v.as_str().filter(|s| s.len() == N * 2).ok_or("a name of another length")?;
     let digits = (0..N).map(|i| s.get(i * 2..i * 2 + 2).and_then(|d| u8::from_str_radix(d, 16).ok()));
     let all: Vec<u8> = digits.collect::<Option<_>>().ok_or("a name that is not hexadecimal")?;
     all.try_into().map_err(|_| "a name of another length".into())
 }
-fn at<'a>(v: &'a Value, name: &str) -> &'a Value {
+pub(crate) fn at<'a>(v: &'a Value, name: &str) -> &'a Value {
     v.get(name).unwrap_or(&Value::Null)
 }
-fn string<'a>(v: &'a Value, name: &str) -> Result<&'a str, Fail> {
+pub(crate) fn string<'a>(v: &'a Value, name: &str) -> Result<&'a str, Fail> {
     at(v, name).as_str().ok_or_else(|| format!("{name} is missing"))
 }
 fn group(v: &Value) -> Result<GroupId, Fail> {
     bytes(at(v, "group")).map(GroupId)
 }
-fn accounts(v: &Value, name: &str) -> Result<Vec<AccountId>, Fail> {
+pub(crate) fn accounts(v: &Value, name: &str) -> Result<Vec<AccountId>, Fail> {
     at(v, name).as_array().map_or(Ok(Vec::new()), |a| a.iter().map(|x| bytes(x).map(AccountId)).collect())
 }
 fn message(g: GroupId, m: &Message) -> Value {
@@ -101,12 +101,15 @@ impl App {
         Ok(match name {
             "chats" => {
                 let all = e.chats().map_err(text)?;
-                Value::Array(all.iter().map(|c| self.chat(c)).collect::<Result<_, _>>()?)
+                let here = all.iter().map(|c| self.chat(c)).collect::<Result<_, _>>()?;
+                Value::Array(old::join_chats(self.engine()?, here)?)
             }
             "chat" => {
                 let g = group(a)?;
                 let c = e.chats().map_err(text)?.into_iter().find(|c| c.group == g);
-                c.map(|c| self.chat(&c)).transpose()?.unwrap_or(Value::Null)
+                let here = c.map(|c| self.chat(&c)).transpose()?.into_iter().collect();
+                let all = old::join_chats(self.engine()?, here)?;
+                all.into_iter().find(|c| at(c, "id") == &hex(&g.0)).unwrap_or(Value::Null)
             }
             "messages" => {
                 let q = Query {
@@ -116,11 +119,20 @@ impl App {
                     limit: at(a, "limit").as_u64().unwrap_or(MANY).min(MANY) as usize,
                 };
                 let g = group(a)?;
-                Value::Array(e.find(g, q).map_err(text)?.iter().map(|m| message(g, m)).collect())
+                let here = e.find(g, q).map_err(text)?.iter().map(|m| message(g, m)).collect();
+                Value::Array(old::join_messages(e, g, q, here)?)
             }
-            "message" => e.message(bytes(at(a, "id"))?).map_err(text)?.map_or(Value::Null, |(g, m)| message(g, &m)),
+            // By its name here, or by the one it had in the network of before.
+            "message" => match old::find(e, at(a, "id"))? {
+                Some(m) => m,
+                None => match bytes(at(a, "id")) {
+                    Ok(id) => e.message(id).map_err(text)?.map_or(Value::Null, |(g, m)| message(g, &m)),
+                    Err(_) => Value::Null,
+                },
+            },
             "send" => {
                 let (g, body) = (group(a)?, string(a, "text")?.as_bytes());
+                go_on(e, g, now)?;
                 // With a name of its own it can be asked again, by another window for one.
                 json!(hex(&if at(a, "id").is_string() {
                     e.send_as(g, bytes(at(a, "id"))?, TEXT, body, now).map_err(text)?
@@ -172,7 +184,11 @@ impl App {
             }
             "members" => {
                 let g = group(a)?;
-                let rules = e.chats().map_err(text)?.into_iter().find(|c| c.group == g).and_then(|c| c.policy);
+                let here = e.chats().map_err(text)?.into_iter().find(|c| c.group == g);
+                if here.is_none() {
+                    return Ok(Value::Array(old::members(e, g)?));
+                }
+                let rules = here.and_then(|c| c.policy);
                 let mut all: BTreeMap<AccountId, (Address, Vec<String>)> = BTreeMap::new();
                 for s in e.papers(g).map_err(text)? {
                     let of = all.entry(s.account()).or_insert((s.statement.address, Vec::new()));
@@ -197,6 +213,10 @@ impl App {
             "person" => {
                 let who = AccountId(bytes(at(a, "account"))?);
                 let chain = if who == me { Some(e.chain().to_vec()) } else { e.person(who).map_err(text)? };
+                let known = e.old_address(who).map_err(text)?.map(|a| format!("0x{}", hex(&a)));
+                if chain.as_ref().is_none_or(Vec::is_empty) && known.is_some() {
+                    return Ok(json!({ "account": hex(&who.0), "address": known, "devices": [] }));
+                }
                 chain.map_or(Value::Null, |c| {
                     let address = c.first().map(|s| format!("0x{}", hex(&s.statement.address)));
                     json!({ "account": hex(&who.0), "address": address, "devices": devices(who, &c) })
@@ -206,7 +226,10 @@ impl App {
                 let all = at(a, "all").as_object().ok_or("nothing to set")?;
                 let some: Vec<(&str, &[u8])> =
                     all.iter().map(|(k, v)| (k.as_str(), v.as_str().unwrap_or_default().as_bytes())).collect();
-                e.set(&some, now).map_err(text)?;
+                match at(a, "at").as_u64() {
+                    Some(when) => e.set_before(&some, when.min(now), now).map_err(text)?,
+                    None => e.set(&some, now).map_err(text)?,
+                }
                 Value::Null
             }
             "settings" => {
@@ -214,6 +237,12 @@ impl App {
                 all.into_iter().map(|(k, v)| (k, json!(String::from_utf8_lossy(&v)))).collect()
             }
             "sign" => json!(hex(&sign(e.device_key(), "app", string(a, "text")?.as_bytes()))),
+            "keepOld" => {
+                let kept = old::keep(e, a)?;
+                self.carry |= !at(a, "chats").is_null();
+                kept
+            }
+            "oldMark" => json!({ "mark": e.old_mark().map_err(text)?, "messages": e.old_count().map_err(text)? }),
             "renew" => {
                 e.renew(now).map_err(text)?;
                 Value::Null
@@ -262,6 +291,18 @@ impl App {
     }
 }
 
+/// A conversation that is only from before goes on here with the first thing that is written in it.
+fn go_on(e: &mut wire_core::Engine, g: GroupId, now: u64) -> Result<(), Fail> {
+    if e.chats().map_err(text)?.iter().any(|c| c.group == g) {
+        return Ok(());
+    }
+    match e.old_chat(g).map_err(text)? {
+        Some(OldChat { peer: Some(p), .. }) => e.open_dm(p).map(|_| ()).map_err(text),
+        // Only its owner can. For anybody else the group is not here, and the engine says so.
+        Some(_) => e.carry_groups(now).map(|_| ()).map_err(text),
+        None => Ok(()),
+    }
+}
 fn name_it(e: &mut wire_core::Engine, g: GroupId, a: &Value, now: u64) -> Result<(), Fail> {
     let old = e.profile(g).map_err(text)?;
     let old = |f: fn(&wire_core::Profile) -> &[u8]| {

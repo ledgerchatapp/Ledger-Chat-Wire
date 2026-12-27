@@ -609,6 +609,31 @@ fn what_was_opened_after_the_copy_is_opened_again() {
     }
 }
 
+/// Two people open the same chat at once and the other one is first. Before this device comes into it the server goes back to
+/// when there was none, and the other person is not there to open it again.
+#[test]
+fn a_chat_that_was_about_to_be_joined_is_opened_again() {
+    let mut s = Server::default();
+    let (mut a, mut b) = (engine(1), engine(2));
+    s.honest(&mut [&mut a, &mut b]);
+    let copy = s.db.clone();
+    let g = b.open_dm(a.me().account).unwrap();
+    b.send(g, 1, b"are you there?", NOW).unwrap();
+    a.open_dm(b.me().account).unwrap();
+    s.honest(&mut [&mut a]);
+    while state(&b, g) != State::Wanted {
+        let r = b.next_request(NOW).unwrap().expect("something to ask");
+        let answer = s.ask(b.me().device, r.clone());
+        b.handle(&r, answer, NOW).unwrap();
+    }
+    again(&mut s, &copy, &mut [&mut b]);
+    assert_eq!(state(&b, g), State::Active);
+    s.honest(&mut [&mut b, &mut a]);
+    a.connected();
+    s.honest(&mut [&mut a, &mut b]);
+    assert_eq!(texts(&a, g), ["are you there?"]);
+}
+
 /// A device that was taken out after the copy was made: the server hears it again from the others.
 #[test]
 fn a_device_taken_out_does_not_come_back_with_the_copy() {

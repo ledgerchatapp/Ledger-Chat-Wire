@@ -254,3 +254,126 @@ fn a_full_account_makes_room_from_the_new_device() {
     run(&mut s, &mut [gone], NOW);
     assert_eq!(gone.news.iter().filter(|n| n["kind"] == "out").count(), 1);
 }
+
+// ---- What there was before ---------------------------------------------------------------------------------------------
+
+fn account_of(p: &Phone) -> String {
+    hex(&AccountId::of(&address_of(p.key.verifying_key())).0)
+}
+fn address(p: &Phone) -> String {
+    format!("0x{}", hex(&address_of(p.key.verifying_key())))
+}
+/// What the reader of the old files gives: a private chat, a group of which `owner` is the owner, and what was written.
+fn old_history(owner: &Phone, all: &[&Phone]) -> Value {
+    let people: Vec<Value> = all.iter().map(|p| json!({ "account": account_of(p), "address": address(p) })).collect();
+    let accounts: Vec<String> = all.iter().map(|p| account_of(p)).collect();
+    json!({
+        "mark": "1", "people": people,
+        "chats": [{ "was": "aa".repeat(16), "owner": account_of(owner), "people": accounts, "name": "Family",
+                    "description": "", "image": "", "born": NOW - 9_000, "inside": true }],
+        "messages": (0..5).map(|i| json!({ "was": "aa".repeat(16), "id": format!("{i:064x}"), "account": accounts[i % accounts.len()],
+            "ns": format!("{}", (NOW - 5_000 + i as u64) * 1_000_000 + 7), "text": format!("old {i}"), "gone": true })).collect::<Vec<_>>(),
+    })
+}
+fn texts(p: &mut Phone, group: &str) -> Vec<String> {
+    let all = p.app.call("messages", &json!({ "group": group }), NOW).unwrap();
+    all.as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap().to_owned()).collect()
+}
+fn old_group(p: &mut Phone) -> Value {
+    let all = p.app.call("chats", &json!({}), NOW).unwrap();
+    all.as_array().unwrap().iter().find(|c| c["kind"] == "group").cloned().unwrap_or(Value::Null)
+}
+
+/// The owner comes first and goes on with the group. The others come whenever they come, each with their own history, and it
+/// is the same conversation for all of them. Two devices of the owner do not make two groups.
+#[test]
+fn an_old_group_goes_on_here() {
+    let mut s = Server::default();
+    let (mut ana, mut tablet, mut ben, mut cat) = (phone(1, 1), phone(1, 2), phone(2, 3), phone(3, 4));
+    let history = old_history(&ana, &[&ana, &ben, &cat]);
+    run(&mut s, &mut [&mut ana, &mut tablet], NOW);
+    for p in [&mut ana, &mut tablet] {
+        let kept = p.app.call("keepOld", &history, NOW).unwrap();
+        assert_eq!((kept["leftOut"].as_u64(), kept["messages"].as_u64()), (Some(0), Some(5)));
+        // Again, and nothing is twice.
+        assert_eq!(p.app.call("keepOld", &history, NOW).unwrap()["messages"], 5);
+    }
+    assert_eq!(old_group(&mut ana)["state"], "old");
+    let g = old_group(&mut ana)["id"].as_str().unwrap().to_owned();
+    run(&mut s, &mut [&mut ana, &mut tablet], NOW + 1_000);
+    for p in [&mut ana, &mut tablet] {
+        let c = old_group(p);
+        assert_eq!(
+            (c["id"].as_str(), c["state"].as_str(), c["name"].as_str()),
+            (Some(&*g), Some("in"), Some("Family"))
+        );
+        assert_eq!(c["was"], json!(["aa".repeat(16)]));
+    }
+
+    // Ben comes. He had it from before, and is let in as soon as the owner is there.
+    run(&mut s, &mut [&mut ben], NOW + 2_000);
+    ben.app.call("keepOld", &history, NOW).unwrap();
+    assert_eq!((old_group(&mut ben)["id"].as_str(), old_group(&mut ben)["state"].as_str()), (Some(&*g), Some("old")));
+    assert_eq!(texts(&mut ben, &g).len(), 5);
+    // Only the owner can go on with it.
+    assert!(ben.app.call("send", &json!({ "group": g, "text": "anybody?" }), NOW).is_err());
+    run(&mut s, &mut [&mut ana, &mut ben], NOW + 3_000);
+    assert_eq!(old_group(&mut ben)["state"], "in");
+    ana.app.call("send", &json!({ "group": g, "text": "here we are" }), NOW + 4_000).unwrap();
+    run(&mut s, &mut [&mut ana, &mut ben, &mut tablet], NOW + 5_000);
+    let all = ["old 0", "old 1", "old 2", "old 3", "old 4", "here we are"];
+    for p in [&mut ana, &mut ben, &mut tablet] {
+        assert_eq!(texts(p, &g), all);
+        let last = p.app.call("messages", &json!({ "group": g, "newestFirst": true, "limit": 2 }), NOW).unwrap();
+        assert_eq!((&last[0]["text"], &last[1]["text"]), (&json!("here we are"), &json!("old 4")));
+    }
+    // Ben leaves. He was in the old one, and is not brought back.
+    ben.app.call("leave", &json!({ "group": g }), NOW + 6_000).unwrap();
+    for t in 7..10 {
+        run(&mut s, &mut [&mut ana, &mut ben], NOW + t * 1_000);
+    }
+    assert_ne!(old_group(&mut ben)["state"], "in");
+
+    // Cat comes days later, without her files: for her it is a group like any other.
+    run(&mut s, &mut [&mut cat], NOW + 300_000_000);
+    run(&mut s, &mut [&mut ana, &mut cat], NOW + 300_001_000);
+    assert_eq!((old_group(&mut cat)["id"].as_str(), old_group(&mut cat)["name"].as_str()), (Some(&*g), Some("Family")));
+}
+
+/// An old private chat goes on with whoever was there, also if they have not come yet.
+#[test]
+fn an_old_private_chat_goes_on_here() {
+    let mut s = Server::default();
+    let (mut ana, mut ben) = (phone(1, 1), phone(2, 2));
+    run(&mut s, &mut [&mut ana], NOW);
+    let message = |id: u8, who: &Phone, ns: u64, text: &str, gone: bool| json!({ "was": "bb".repeat(16), "id": hex(&[id; 32]), "account": account_of(who), "ns": ns.to_string(), "text": text, "gone": gone });
+    let at = (NOW - 1_000) * 1_000_000;
+    let mut messages = vec![message(1, &ana, at + 1, "one", true), message(2, &ben, at + 2, "two", true)];
+    messages.push(message(3, &ana, at + 3, "it never left", false));
+    messages.push(json!({ "was": "bb".repeat(16), "id": "nonsense", "text": "?" }));
+    let old = json!({
+        "mark": "", "messages": messages, "people": [{ "account": account_of(&ben), "address": address(&ben) }],
+        "chats": [{ "was": "bb".repeat(16), "peer": account_of(&ben), "born": 5, "inside": true }],
+    });
+    // A line that does not hold is counted, and stops nothing.
+    assert_eq!(ana.app.call("keepOld", &old, NOW).unwrap(), json!({ "leftOut": 1, "messages": 3 }));
+    let c = ana.app.call("chats", &json!({}), NOW).unwrap()[0].clone();
+    assert_eq!(
+        (c["kind"].as_str(), c["state"].as_str(), c["peer"].as_str()),
+        (Some("private"), Some("old"), Some(&*account_of(&ben)))
+    );
+    // Who it is with is known, although he is not here.
+    let him = ana.app.call("person", &json!({ "account": account_of(&ben) }), NOW).unwrap();
+    assert_eq!((him["address"].as_str(), him["devices"].as_array().unwrap().len()), (Some(&*address(&ben)), 0));
+    let g = c["id"].as_str().unwrap().to_owned();
+    let third = ana.app.call("message", &json!({ "id": hex(&[3; 32]) }), NOW).unwrap();
+    assert_eq!((third["state"].as_str(), third["text"].as_str()), (Some("failed"), Some("it never left")));
+
+    ana.app.call("send", &json!({ "group": g, "text": "are you here?" }), NOW).unwrap();
+    run(&mut s, &mut [&mut ana], NOW + 1_000);
+    assert_eq!(texts(&mut ana, &g), ["one", "two", "it never left", "are you here?"]);
+    // Ben comes two weeks later, and what was written for him is there.
+    run(&mut s, &mut [&mut ben], NOW + 1_209_600_000);
+    run(&mut s, &mut [&mut ana, &mut ben], NOW + 1_209_601_000);
+    assert_eq!(texts(&mut ben, &g), ["are you here?"]);
+}

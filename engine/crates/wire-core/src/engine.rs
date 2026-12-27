@@ -101,6 +101,7 @@ impl Setup {
             claim: None,
             signed_out: false,
             sign_again: false,
+            sure: BTreeSet::new(),
             unknown: 0,
         };
         e.connected();
@@ -158,7 +159,7 @@ fn settle<K: Ord>(all: &mut BTreeMap<K, Want>, k: &K) {
 }
 
 pub struct Engine {
-    db: Connection,
+    pub(crate) db: Connection,
     tools: Tools,
     chain: Vec<SignedStatement>,
     ask: Ask,
@@ -166,6 +167,8 @@ pub struct Engine {
     strikes: BTreeMap<(GroupId, u64), u8>,
     /// The change that the key packages on their way are for.
     claim: Option<(GroupId, i64, AccountId)>,
+    /// Groups of which the server said, on this connection, that it has all that this device read.
+    sure: BTreeSet<GroupId>,
     signed_out: bool,
     sign_again: bool,
     /// Times in a row that the server did not know this device.
@@ -226,7 +229,7 @@ pub struct Trouble {
 
 /// The database with nothing half done in it. A step can fail so badly that not even undoing it was possible, and what
 /// it left would be read as if it were true.
-fn clean(db: &Connection) -> Res<&Connection> {
+pub(crate) fn clean(db: &Connection) -> Res<&Connection> {
     if !db.is_autocommit() {
         db.execute_batch("ROLLBACK")?;
     }
@@ -280,7 +283,7 @@ fn message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
 impl Engine {
     /// All of it is kept, or nothing is. After an error the groups are read again from the database, because what is in
     /// memory may be ahead of it.
-    fn step<T>(&mut self, f: impl FnOnce(&Connection, &mut Tools) -> Res<T>) -> Res<T> {
+    pub(crate) fn step<T>(&mut self, f: impl FnOnce(&Connection, &mut Tools) -> Res<T>) -> Res<T> {
         let tx = clean(&self.db)?.unchecked_transaction()?;
         let told = self.tools.news.len();
         let done = f(&self.db, &mut self.tools).and_then(|v| tx.commit().map(|()| v).map_err(Error::Db));
@@ -322,6 +325,7 @@ impl Engine {
     /// Call it on every new connection: what happened meanwhile has to be asked for.
     pub fn connected(&mut self) {
         let chains = std::mem::take(&mut self.ask.chains);
+        self.sure.clear();
         self.ask = Ask { register: true, key_packages: true, chains, ..Ask::default() };
         self.ask.welcomes.raise();
         self.ask.groups.raise();
@@ -572,6 +576,13 @@ impl Engine {
     }
     /// Kept here, and told to the other devices of this person. An empty value takes it away.
     pub fn set(&mut self, some: &[(&str, &[u8])], now_ms: u64) -> Res<()> {
+        self.set_at(some, None, now_ms)
+    }
+    /// The same with something that the person decided before now, somewhere else. What they decided later stays.
+    pub fn set_before(&mut self, some: &[(&str, &[u8])], when_ms: u64, now_ms: u64) -> Res<()> {
+        self.set_at(some, Some(when_ms), now_ms)
+    }
+    fn set_at(&mut self, some: &[(&str, &[u8])], when: Option<u64>, now_ms: u64) -> Res<()> {
         let own = self.open_own()?;
         self.step(|db, t| {
             for part in some.chunks(100) {
@@ -582,13 +593,18 @@ impl Engine {
                     }
                     let q = "SELECT stamp FROM setting WHERE name = ?1";
                     let old: Option<u64> = db.query_row(q, [name.as_bytes()], |r| r.get(0)).optional()?;
-                    let stamp = now_ms.max(old.map_or(0, |o| o + 1));
+                    let stamp = when.unwrap_or_else(|| now_ms.max(old.map_or(0, |o| o + 1)));
+                    if when.is_some() && old.is_some_and(|o| o >= stamp) {
+                        continue;
+                    }
                     let s = Setting { name: Blob(name.as_bytes().to_vec()), value: Blob(value.to_vec()), stamp };
                     extra::keep_setting(db, &s)?;
                     new.push(s);
                 }
-                let body = Settings { whole: false, all: List(new) }.to_bytes();
-                write(db, t, own, KIND_SETTINGS, &body, now_ms)?;
+                if !new.is_empty() {
+                    let body = Settings { whole: false, all: List(new) }.to_bytes();
+                    write(db, t, own, KIND_SETTINGS, &body, now_ms)?;
+                }
             }
             Ok(())
         })
@@ -666,10 +682,6 @@ impl Engine {
                 }
             }
         }
-        if self.ask.welcomes.now {
-            self.ask.welcomes.asked();
-            return Ok(Some(Request::FetchWelcomes(self.welcome_number()?)));
-        }
         if self.ask.groups.now {
             self.ask.groups.asked();
             return Ok(Some(Request::ListGroups));
@@ -681,6 +693,10 @@ impl Engine {
                 return Ok(Some(Request::Common(Places { group, read: List(read) })));
             }
             self.went_back(group, None)?;
+        }
+        if self.ask.welcomes.now {
+            self.ask.welcomes.asked();
+            return Ok(Some(Request::FetchWelcomes(self.welcome_number()?)));
         }
         if let Some((a, w)) = self.ask.chains.iter_mut().next() {
             w.asked();
@@ -771,7 +787,9 @@ impl Engine {
     fn later(&mut self, n: i64, now_ms: u64) -> Res<()> {
         self.step(|db, _| {
             db.execute(
-                "UPDATE intent SET tries = tries + 1, retry_at = ?2 + ?3 * (tries + 1) WHERE n = ?1",
+                // Soon at first: somebody who is coming in right now takes a few seconds to be ready.
+                "UPDATE intent SET tries = tries + 1,
+                   retry_at = ?2 + CASE tries WHEN 0 THEN 3000 WHEN 1 THEN 15000 ELSE ?3 * tries END WHERE n = ?1",
                 params![n, now_ms, LOOK_AGAIN_MS],
             )?;
             let q = "DELETE FROM intent WHERE n = ?1 AND tries > 20 RETURNING grp";
@@ -915,6 +933,15 @@ impl Engine {
         for w in all {
             let known =
                 db::group(clean(&self.db)?, w.group)?.is_some_and(|r| r.state == State::Active && r.cursor >= w.seq);
+            if known && self.sure.insert(w.group) {
+                // Either it came in by itself before this reached it, or the server went back and somebody opened the group
+                // again: then this is the way into the new one, and what this device has is of one that is no more. The
+                // welcome stays in the server until that is known.
+                self.doubt(w.group)?;
+                self.ask.welcomes.answered();
+                self.ask.welcomes.now = true;
+                return Ok(());
+            }
             let came_in = known
                 || match self.step(|db, t| {
                     t.welcomed(db, w)?;

@@ -9,11 +9,13 @@ mod db;
 mod engine;
 mod extra;
 mod group;
+mod old;
 
 pub use content::{Content, KIND_LEAVE, MAX_BODY};
 pub use db::State;
 pub use engine::{Chat, Engine, Message, News, Query, Setup, Trouble};
 pub use extra::{Profile, KIND_HIDDEN};
+pub use old::{OldChat, OldMessage};
 
 /// Why a step could not be done. Nothing of it was kept.
 #[derive(Debug)]
