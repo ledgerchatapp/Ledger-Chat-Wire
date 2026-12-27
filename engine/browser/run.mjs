@@ -2,7 +2,8 @@
 // Opens the laboratory in a real browser: BROWSER=chromium|firefox|webkit node run.mjs
 // Fails if a message does not arrive, if the files can be read, or if the engine is heavier than it may be.
 import http from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { brotliCompressSync, constants } from 'node:zlib';
 import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,16 +29,19 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r));
 
 const wasm = await readFile(join(here, 'pkg/wire_wasm_bg.wasm'));
 const brotli = brotliCompressSync(wasm, { params: { [constants.BROTLI_PARAM_QUALITY]: 9 } }).length;
-const browser = await playwright[browserName].launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
-const page = await (await browser.newContext()).newPage();
+// With a profile on the disk. Without one it is a private window, and there WebKit gives a page no private files.
+const profile = await mkdtemp(join(tmpdir(), 'wire-lab-'));
+const browser = await playwright[browserName].launchPersistentContext(profile, process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+const page = await browser.newPage();
 page.on('console', (m) => console.error(`[page] ${m.text()}`));
 await page.goto(`http://127.0.0.1:${server.address().port}/`);
 const out = await Promise.race([
   page.evaluate(() => window.result),
   new Promise((r) => setTimeout(() => r({ error: 'nothing after three minutes' }), 180_000).unref()),
 ]);
-const version = browser.version();
+const version = browser.browser()?.version() ?? '';
 await browser.close();
+await rm(profile, { recursive: true, force: true });
 server.close();
 
 console.log(`### ${browserName} ${version}\n\n| | |\n|---|---:|`);
