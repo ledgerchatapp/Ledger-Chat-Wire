@@ -1,0 +1,20 @@
+[package]
+name = "wire-spike"
+description = "F0 of the message engine: two people and a group, with OpenMLS and the post-quantum suite. Measurements, not a product."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unused_must_use = "deny"
+
+[dependencies]
+openmls.workspace = true
+openmls_traits.workspace = true
+openmls_basic_credential.workspace = true
+
+[dev-dependencies]
+openmls_rust_crypto.workspace = true
+openmls_libcrux_crypto.workspace = true

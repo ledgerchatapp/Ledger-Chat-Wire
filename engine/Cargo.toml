@@ -1,3 +1,5 @@
+# Ledger Chat's own message engine (docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md, docs/protocol/WIRE_SPEC.md).
+# Nothing here reaches the app.
 [workspace]
 resolver = "2"
 members = ["crates/*"]
@@ -12,7 +14,9 @@ publish = false
 # Exact versions on purpose: the group encryption is what everything else rests on.
 [workspace.dependencies]
 openmls = { version = "=0.10.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
-openmls_traits = "=0.7.0"
+openmls_traits = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "=0.5.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_rust_crypto = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_sqlite_storage = "=0.4.0"
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled", "fallible_uint", "hooks"] }
@@ -41,3 +45,13 @@ indexing_slicing = "deny"
 opt-level = 3
 lto = "thin"
 overflow-checks = true
+
+# Phase F0 (crates/wire-spike*) is weighed with the settings it was measured with.
+[profile.spike]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = false

@@ -1,0 +1,30 @@
+# cargo deny check: what this workspace may depend on. A dependency is code that will hold people's keys.
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"]
+private = { ignore = true }
+# HPKE, which OpenMLS uses to open a welcome, is under MPL-2.0 and not MIT. It can be used and shipped, unchanged, inside
+# something with another licence; whoever ships it says where its source is (docs/wire/STATUS.md). By name, so that another
+# package with that licence does not come in unseen.
+exceptions = [
+  { crate = "hpke-rs", allow = ["MPL-2.0"] },
+  { crate = "hpke-rs-crypto", allow = ["MPL-2.0"] },
+  { crate = "hpke-rs-rust-crypto", allow = ["MPL-2.0"] },
+  { crate = "hpke-rs-libcrux", allow = ["MPL-2.0"] },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

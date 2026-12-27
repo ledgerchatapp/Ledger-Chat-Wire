@@ -3062,6 +3062,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "wire-spike"
+version = "0.1.0"
+dependencies = [
+ "openmls",
+ "openmls_basic_credential",
+ "openmls_libcrux_crypto",
+ "openmls_rust_crypto",
+ "openmls_traits",
+]
+
+[[package]]
+name = "wire-spike-wasm"
+version = "0.1.0"
+dependencies = [
+ "openmls",
+ "openmls_libcrux_crypto",
+ "openmls_rust_crypto",
+ "wasm-bindgen",
+ "wire-spike",
+]
+
+[[package]]
 name = "wire-types"
 version = "0.1.0"
 dependencies = [
