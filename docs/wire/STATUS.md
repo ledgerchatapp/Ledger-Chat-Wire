@@ -10,7 +10,7 @@ Revisión interna; no sustituye a una externa.
 | F0 · ¿Se puede? | **En curso.** Hechas la 1, la 2, la 3 y la 6; de la 4, lo que se puede medir en un ordenador. Falta la 5 | `.github/workflows/wire-engine.yml` |
 | F1 · Formatos y especificación | **Hecha** (#925). Falta que alguien de fuera la lea | `docs/protocol/WIRE_SPEC.md` |
 | F2 · Núcleo y simulador | **Hecha** (#925). Un millón de mensajes simulados: pendiente de la pasada de la noche | `engine/crates/wire-core`, `engine/crates/wire-sim`, `.github/workflows/wire.yml` |
-| F3 · Servidor | **En curso.** Funciona sobre PostgreSQL y aguanta que maten a uno de dos. La puerta con la app, la conexión cifrada con la base y las órdenes del operador están escritas. Una copia se ha restaurado y comparado. Faltan desplegarlo, la carga con 1.000 y 10.000 dispositivos, y que los móviles sigan bien si se restaura una copia de ayer | `engine/crates/wire-server`, `engine/kill-a-server.sh`, `infra/wire/`, `test/unit/wire/token.test.ts` |
+| F3 · Servidor | **En curso.** Funciona sobre PostgreSQL y aguanta que maten a uno de dos. La puerta con la app, la conexión cifrada con la base y las órdenes del operador están escritas. Una copia se ha restaurado y comparado. Si se restaura una copia vieja, los móviles lo notan y vuelven a enviar lo que falta. Faltan desplegarlo y la carga con 1.000 y 10.000 dispositivos | `engine/crates/wire-server`, `engine/kill-a-server.sh`, `infra/wire/`, `test/unit/wire/token.test.ts` |
 | F4 en adelante | Sin empezar | |
 
 ### F0, tarea a tarea
@@ -90,6 +90,16 @@ En las tres, todos los mensajes llegaron una vez y en orden. En la tercera hubo 
 ### El simulador
 
 Red que pierde y repite, programas que mueren a mitad de una escritura y discos que fallan. 1.200 mundos con el código de este cambio: 75.774 mensajes, 203.536 entregas y 23.144 muertes. Ninguno perdido, ninguno repetido.
+
+### Si se restaura una copia vieja del servidor
+
+Es el caso V-15 de la auditoría, que «casi nunca se prueba»: los móviles van por delante del servidor y él no lo sabe. Antes, los mensajes de esas horas se habrían perdido sin aviso, y quien hubiera sido expulsado ese día habría vuelto a leer.
+
+Ahora cada dispositivo lo nota, averigua hasta dónde llega la copia, vuelve a enviar lo suyo y arregla el grupo. Mientras haya dentro alguien a quien vio salir, no dice nada.
+
+Simulado en uno de cada tres mundos: 1.300 mundos, 686 restauraciones, 81.966 mensajes y ninguno perdido de los que alguien conservaba. Con PostgreSQL de verdad, 90 mundos y 45 restauraciones. Hay cuatro pruebas directas en `engine/crates/wire-sim/tests/attacks.rs`.
+
+**Lo que no se salva:** lo que otros escriban, en los minutos que tarde en volver un dispositivo que había perdido un cambio del grupo. Ese dispositivo lo dice.
 
 ## Lo que ha salido por el camino
 
