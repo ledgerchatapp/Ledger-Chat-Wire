@@ -10,11 +10,11 @@ Revisión interna; no sustituye a una externa.
 | F0 · ¿Se puede? | **Hecha**, menos medir en un móvil real | `.github/workflows/wire-engine.yml` |
 | F1 · Formatos y especificación | **Hecha** (#925). Falta que alguien de fuera la lea | `docs/protocol/WIRE_SPEC.md` |
 | F2 · Núcleo y simulador | **Hecha** (#925). Un millón de mensajes simulados: pendiente de la pasada de la noche | `engine/crates/wire-core`, `engine/crates/wire-sim`, `.github/workflows/wire.yml` |
-| F3 · Servidor | **En curso.** Funciona sobre PostgreSQL y aguanta que maten a uno de dos. La puerta con la app, la conexión cifrada con la base y las órdenes del operador están escritas. Una copia se ha restaurado y comparado. Si se restaura una copia vieja, los móviles lo notan y vuelven a enviar lo que falta. Faltan desplegarlo y la carga con 1.000 y 10.000 dispositivos | `engine/crates/wire-server`, `engine/kill-a-server.sh`, `infra/wire/`, `test/unit/wire/token.test.ts` |
-| F4 y F6 · La app | **Escrita y apagada.** El chat, los grupos y las comunidades funcionan sobre nuestro motor sin cambiar sus pantallas. Un motor para todas las ventanas. Falta probarla en móviles | `lib/wire/`, `test/wire/`, `test/wire/page/run.mjs`, `scripts/wire/two-people.mjs` |
-| F5 · Grupos y comunidades | **En curso.** Hechas las comunidades cifradas de hoy. Faltan entrar con un enlace sin que haya nadie, «escribiendo» y llamadas con su clave aparte, y ensayar el cambio de cifrado | `test/wire/communities.test.ts` |
-| F7 · Historial antiguo | **Hecha.** Los grupos y los canales continúan. Falta el botón para borrar los ficheros antiguos | `lib/wire/import/`, `scripts/wire/old-history.mjs`, `test/wire/old.test.ts` |
-| F8 a F11 | Sin empezar | |
+| F3 · Servidor | **Escrito y medido. Falta desplegarlo, que es del operador.** Funciona sobre PostgreSQL y aguanta que maten a uno de dos y 10.000 conexiones. Una copia se ha restaurado y comparado. Si se restaura una copia vieja, los móviles lo notan y vuelven a enviar lo que falta | `engine/crates/wire-server`, `engine/kill-a-server.sh`, `infra/wire/`, `test/unit/wire/token.test.ts`, `wire-load` |
+| F4 y F6 · La app | **Escrita y apagada.** El chat, los grupos y las comunidades funcionan sobre nuestro motor sin cambiar sus pantallas. Dos personas hablan en la app compilada como en producción, con el servidor real. El agente del ordenador también, y cambia de red solo. Falta probarla en móviles | `lib/wire/`, `test/wire/`, `scripts/wire/two-people.mjs`, `packages/ledgerchat-agent/src/wire/` |
+| F5 · Grupos y comunidades | **En curso.** Hechas las comunidades cifradas de hoy. El cambio de cifrado está ensayado con la librería, no en el motor. Faltan entrar con un enlace sin que haya nadie, y «escribiendo» y llamadas con su clave aparte | `test/wire/communities.test.ts`, `engine/crates/wire-spike/tests/library_facts.rs` |
+| F7 · Historial antiguo | **Hecha.** Los grupos y los canales continúan. La copia antigua, que no está cifrada, se borra con un botón en Ajustes › Almacenamiento | `lib/wire/import/`, `scripts/wire/old-history.mjs`, `test/wire/old.test.ts` |
+| F8 a F11 | Sin empezar. La guía del día está en `docs/wire/DIA_DEL_PASO.md` | |
 
 ### F0, tarea a tarea
 
@@ -106,16 +106,28 @@ Se repite con `wire-load` (`engine/crates/wire-sim/src/load.rs`).
 
 ### En la página, con el código de la app
 
-Chromium 143 en los ordenadores de GitHub, con el servicio real detrás. Dos personas, varias ventanas, conexiones que se cortan y el navegador cerrado de golpe.
+En los ordenadores de GitHub, con el servicio real detrás. Varias ventanas, conexiones que se cortan y el navegador cerrado de golpe.
 
-| | |
-|---|---:|
-| Entrar por primera vez, con su firma | 386 ms |
-| Cada mensaje, hasta que lo tiene el servidor | 27 ms |
-| Abrir una segunda ventana | 7 ms |
-| Volver a abrir otro día, sin firmar | 182 ms |
+| | Chromium 143 | Firefox 144 |
+|---|---:|---:|
+| Entrar por primera vez, con su firma | 258 ms | 364 ms |
+| Cada mensaje, hasta que lo tiene el servidor | 14 ms | 52 ms |
+| Abrir una segunda ventana | 9 ms | 27 ms |
+| Volver a abrir otro día, sin firmar | 126 ms | 213 ms |
+
+En WebKit 26.0 también pasa.
 
 El texto no aparece en los ficheros y la llave no se puede sacar del navegador.
+
+### Dos personas en la app de verdad
+
+La app compilada como en producción, con el interruptor encendido, su PostgreSQL, nuestro servidor y dos carteras que firman. Entran, se escriben, se corta la red, se cierra y se abre. Todo aparece una vez y en orden, sin volver a firmar, y con la marca de «leído». Volver a abrir la app con todo a la vista: 2,5 segundos. La consola no nombra a XMTP. Es el trabajo «Two people in the app».
+
+### El agente del ordenador
+
+Usa el mismo motor que la app, dentro de Node y sobre el disco. Conserva su dirección. Con el servicio real: escribe a su dueño, oye la respuesta, recibe lo que llegó mientras estaba cerrado, y si no hay red guarda el mensaje y sale solo. Lo que dice otra persona no cuenta como del dueño. Revocado, deja de escribir.
+
+Pregunta a la web en qué red está el chat, al arrancar y cada quince minutos. El día del paso cambia solo, y si se vuelve atrás, vuelve también (`test/wire/agent.test.ts`, `packages/ledgerchat-agent/test/wire.test.js`).
 
 ### El historial antiguo
 
@@ -139,12 +151,13 @@ Es el caso V-15 de la auditoría, que «casi nunca se prueba»: los móviles van
 
 Ahora cada dispositivo lo nota, averigua hasta dónde llega la copia, vuelve a enviar lo suyo y arregla el grupo. Mientras haya dentro alguien a quien vio salir, no dice nada.
 
-Simulado en uno de cada tres mundos: 1.300 mundos, 686 restauraciones, 81.966 mensajes y ninguno perdido de los que alguien conservaba. Con PostgreSQL de verdad, 90 mundos y 45 restauraciones. Hay cuatro pruebas directas en `engine/crates/wire-sim/tests/attacks.rs`.
+Simulado en uno de cada dos mundos con el código de hoy: 9.000 mundos, 4.734 restauraciones, 344.453 mensajes y ninguno perdido de los que alguien conservaba. Con PostgreSQL de verdad, 120 mundos y 66 restauraciones. Hay cuatro pruebas directas en `engine/crates/wire-sim/tests/attacks.rs`.
 
 **Lo que no se salva:** lo que otros escriban, en los minutos que tarde en volver un dispositivo que había perdido un cambio del grupo. Ese dispositivo lo dice.
 
 ## Lo que ha salido por el camino
 
+- **Una marca de «leído» se perdía al volver a abrir un chat.** Pasaba con cualquier motor. Lo enseñó la prueba de las dos personas.
 - **Cerrar sesión habría destruido los mensajes.** El cierre borra las bases que no conoce, y la llave nueva no estaba en la lista. Cada entrada habría gastado uno de los diez dispositivos. Lo encontró un test que ya existía (#946).
 - **Un chat privado podía perderse** si dos personas lo abrían a la vez y justo entonces se restauraba una copia del servidor. Lo encontró el simulador tras 4.588 mundos (`a_chat_that_was_about_to_be_joined_is_opened_again`).
 - **Una invitación se tiraba sin comprobar que era del mismo grupo.** Tras una restauración, quien la tiraba perdía lo escrito hasta que volvía a entrar. Ahora pregunta antes.
@@ -160,7 +173,7 @@ Simulado en uno de cada tres mundos: 1.300 mundos, 686 restauraciones, 81.966 me
 - **En una ventana privada de Safari no hay dónde guardar.** El navegador contesta «operation failed for an unknown transient reason». La app tiene que decirlo con palabras claras antes de entrar, y no dejar que parezca una avería.
 - **Una clave de tamaño equivocado no da error.** Esa versión de SQLite3 Multiple Ciphers la toma por una contraseña y sigue. El tamaño lo comprobamos nosotros.
 - **Solo cabe un SQLite.** OpenMLS trae su propio almacén (`openmls_sqlite_storage`), que pide una versión concreta. Usamos la misma, y así sus claves y nuestros mensajes se podrán guardar en una sola transacción. Todavía no lo hemos probado.
-- **No todo es MIT.** La pieza que abre las bienvenidas (`hpke-rs`) tiene licencia MPL-2.0. Se puede usar sin cambiarla, y hay que decir dónde está su código al publicar la app. `NOTICE` se cambia en F6, cuando llegue a la gente.
+- **No todo es MIT.** La pieza que abre las bienvenidas (`hpke-rs`) tiene licencia MPL-2.0. Se puede usar sin cambiarla, y hay que decir dónde está su código al publicar la app. `NOTICE` ya lo dice, y Ajustes › Acerca de lista las 220 piezas del motor cuando la versión lo lleva (`engine/licenses.json`).
 
 ## Pido al operador
 

@@ -177,7 +177,7 @@ The way in that a commit leaves for the next one has a key that only members can
 
 ## 10. Versions
 
-The network name in the statements ends with the version. A server or a device that reads something it does not know refuses it; it never passes over it. Moving a group to another suite is done with `ReInit` (RFC 9420 §11.2), which OpenMLS has since 0.10. **Not built yet:** it has to be tried before anybody moves here.
+The network name in the statements ends with the version. A server or a device that reads something it does not know refuses it; it never passes over it. Moving a group to another suite is done with `ReInit` (RFC 9420 §11.2), which OpenMLS has since 0.10. It is rehearsed with the library (`a_group_moves_to_another_suite_and_the_old_one_stops`): the old group stops for everybody, the new one is worth nothing to who was not in it, and a failed attempt to come in spends the keys that were left for it. The engine does not start it by itself yet; that is a new version. **Not built yet:** it has to be tried before anybody moves here.
 
 ## 11. On a device
 
@@ -186,6 +186,7 @@ The network name in the statements ends with the version. A server or a device t
 - **If the browser threw away the key** and not the files, nobody can open them. The device starts again as a new one, and the person signs.
 - **Signing out** leaves the database and its key, as the files of XMTP were left. Otherwise each sign-in would use one of the ten devices.
 - **The program** is built from this repository by the image of the app, and its folder is the hash of what is inside.
+- **On a computer,** Ledger Chat Agent runs the same program in Node.js. Its database is in a folder of its user, closed with a key made from the agent's own (HMAC-SHA256, `ledgerchat-agent:wire-db:v1`). One process has a folder at a time; another agent takes a folder and a device of its own.
 
 ## 12. Decided and not built
 
