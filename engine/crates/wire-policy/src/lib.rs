@@ -89,7 +89,7 @@ pub struct Member {
 
 /// What every device says it understands: this suite, these rules, and nothing more.
 pub fn capabilities() -> Capabilities {
-    let rules = [ExtensionType::Unknown(POLICY_EXTENSION)];
+    let rules = [ExtensionType::Unknown(POLICY_EXTENSION), ExtensionType::LastResort];
     Capabilities::new(None, Some(&[SUITE]), Some(&rules), None, Some(&[CredentialType::Basic]))
 }
 
@@ -244,7 +244,7 @@ pub struct CommitView<'a> {
     pub evidence: &'a Evidence,
     /// Seconds since 1970, when the server took it.
     pub accepted_at: u64,
-    /// Devices that this side already knows to be out of their account.
+    /// Devices that an earlier commit of this group took out because their account did. They never come back.
     pub revoked: &'a dyn Fn(&DeviceId) -> bool,
 }
 

@@ -1,0 +1,17 @@
+[package]
+name = "wire-sim"
+description = "Runs the real engine and the real service in one process, with a network, a disk and a clock that fail"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+k256.workspace = true
+rusqlite.workspace = true
+wire-core.workspace = true
+wire-policy.workspace = true
+wire-server.workspace = true
+wire-types.workspace = true

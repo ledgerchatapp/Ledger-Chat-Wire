@@ -1,0 +1,611 @@
+//! What is done to a group: opening it, coming in, changing who is in it, writing and reading. Each function runs inside
+//! one transaction that its caller opens.
+
+use crate::content::{Content, KIND_LEAVE};
+use crate::db::{self, Provider, State};
+use crate::{mls, Error, Res};
+use ed25519_dalek::{Signer as _, SigningKey};
+use openmls::prelude::{tls_codec::DeserializeBytes, tls_codec::Serialize, *};
+use openmls_rust_crypto::RustCrypto;
+use openmls_traits::signatures::{Signer, SignerError};
+use openmls_traits::{types::SignatureScheme, OpenMlsProvider};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeMap;
+use wire_policy::{
+    capabilities, check_commit, check_group, credential, member, CommitView, GroupPolicy, Kind, Member, SUITE,
+};
+use wire_types::{wire_enum, Commit, GroupId, KeyPackages, Welcome, *};
+
+/// Epochs whose keys are kept for what was sealed just before a renewal. The server uses the same number.
+const PAST_EPOCHS: usize = 5;
+const KEY_PACKAGE_DAYS: u64 = 84;
+const BATCH: usize = 8;
+
+wire_enum! {
+    /// A change that this device wants. It stays until a commit with it is in the group, whatever happens to the first try.
+    pub enum Intent {
+        1 => Add(AccountId),
+        2 => Renew,
+        /// Out, and not back.
+        3 => PutOut(AccountId),
+        /// A device that its own account took out.
+        4 => TakeOut(SignedStatement),
+        5 => LetGo(Leave),
+        6 => SetRules(GroupPolicy),
+    }
+}
+
+pub(crate) struct Me {
+    pub key: SigningKey,
+    pub member: Member,
+    pub admission: SignedStatement,
+}
+impl Signer for Me {
+    fn sign(&self, m: &[u8]) -> Result<Vec<u8>, SignerError> {
+        Ok(self.key.sign(m).to_bytes().to_vec())
+    }
+    fn signature_scheme(&self) -> SignatureScheme {
+        SignatureScheme::ED25519
+    }
+}
+impl Me {
+    fn credential(&self) -> CredentialWithKey {
+        let signature_key = self.member.device.0.to_vec().into();
+        CredentialWithKey { credential: credential(&self.admission), signature_key }
+    }
+}
+
+pub(crate) type Live = BTreeMap<GroupId, MlsGroup>;
+pub(crate) type Random = Box<dyn FnMut(&mut [u8]) + Send>;
+
+/// Everything but the database.
+pub(crate) struct Tools {
+    pub crypto: RustCrypto,
+    pub me: Me,
+    pub live: Live,
+    /// Devices whose statement was already checked: a signature does not go bad.
+    pub known: BTreeMap<(DeviceId, [u8; 65]), Member>,
+    pub random: Random,
+}
+
+fn mls_id(id: GroupId) -> openmls::prelude::GroupId {
+    openmls::prelude::GroupId::from_slice(&id.0)
+}
+fn join_config() -> MlsGroupJoinConfig {
+    MlsGroupJoinConfig::builder()
+        .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .max_past_epochs(PAST_EPOCHS)
+        .sender_ratchet_configuration(SenderRatchetConfiguration::new(64, 100_000))
+        .use_ratchet_tree_extension(false)
+        .build()
+}
+fn bytes(m: &impl Serialize) -> Res<Vec<u8>> {
+    m.tls_serialize_detached().map_err(mls)
+}
+
+impl Tools {
+    pub fn random<const N: usize>(&mut self) -> [u8; N] {
+        let mut b = [0; N];
+        (self.random)(&mut b);
+        b
+    }
+    fn who(known: &mut BTreeMap<(DeviceId, [u8; 65]), Member>, c: &Credential, key: &[u8]) -> Res<Member> {
+        let id = BasicCredential::try_from(c.clone()).ok().and_then(|b| SignedStatement::from_bytes(b.identity()).ok());
+        let id =
+            id.filter(|s| s.statement.device.0 == key).map(|s| (s.statement.device, s.signature, s.statement.address));
+        if let Some((device, signature, address)) = &id {
+            if let Some(m) = known.get(&(*device, *signature)).filter(|m| m.account == AccountId::of(address)) {
+                return Ok(*m);
+            }
+        }
+        let m = member(c, key)?;
+        if let Some((device, signature, _)) = id {
+            known.insert((device, signature), m);
+        }
+        Ok(m)
+    }
+    fn seats<'a>(
+        known: &mut BTreeMap<(DeviceId, [u8; 65]), Member>,
+        all: impl Iterator<Item = openmls::prelude::Member> + 'a,
+    ) -> Res<Vec<(u32, Member)>> {
+        all.map(|m| Ok((m.index.u32(), Self::who(known, &m.credential, &m.signature_key)?))).collect()
+    }
+    fn load<'a>(live: &'a mut Live, p: &Provider<'_>, id: GroupId) -> Res<&'a mut MlsGroup> {
+        use std::collections::btree_map::Entry::{Occupied, Vacant};
+        match live.entry(id) {
+            Occupied(g) => Ok(g.into_mut()),
+            Vacant(v) => Ok(v.insert(
+                MlsGroup::load(p.storage(), &mls_id(id)).map_err(Error::Db)?.ok_or(Error::No("no such group"))?,
+            )),
+        }
+    }
+    pub fn members(&mut self, db: &Connection, id: GroupId) -> Res<Vec<Member>> {
+        let p = Provider::new(&self.crypto, db);
+        let g = Self::load(&mut self.live, &p, id)?;
+        Ok(Self::seats(&mut self.known, g.members())?.into_iter().map(|s| s.1).collect())
+    }
+    pub fn policy(&mut self, db: &Connection, id: GroupId) -> Res<GroupPolicy> {
+        let p = Provider::new(&self.crypto, db);
+        Ok(GroupPolicy::of(Self::load(&mut self.live, &p, id)?.public_group().group_context())?)
+    }
+    pub fn fingerprint(&mut self, db: &Connection, id: GroupId) -> Res<(u64, Vec<u8>)> {
+        let p = Provider::new(&self.crypto, db);
+        let g = Self::load(&mut self.live, &p, id)?;
+        Ok((g.epoch().as_u64(), g.epoch_authenticator().as_slice().to_vec()))
+    }
+    pub fn forget(&mut self, db: &Connection, id: GroupId) -> Res<()> {
+        let p = Provider::new(&self.crypto, db);
+        if let Ok(g) = Self::load(&mut self.live, &p, id) {
+            g.delete(p.storage()).map_err(Error::Db)?;
+        }
+        self.live.remove(&id);
+        Ok(())
+    }
+
+    pub fn key_packages(&mut self, db: &Connection, now: u64, how_many: usize, last_resort: bool) -> Res<KeyPackages> {
+        let p = Provider::new(&self.crypto, db);
+        let make = |last: bool| -> Res<Blob<MAX_KEY_PACKAGE>> {
+            let life = Lifetime::init((now / 1000).saturating_sub(3_600), now / 1000 + KEY_PACKAGE_DAYS * 86_400);
+            let mut b = KeyPackage::builder().key_package_lifetime(life).leaf_node_capabilities(capabilities());
+            if last {
+                b = b.mark_as_last_resort();
+            }
+            Ok(Blob(bytes(b.build(SUITE, &p, &self.me, self.me.credential()).map_err(mls)?.key_package())?))
+        };
+        let one_use = (0..how_many).map(|_| make(false)).collect::<Res<Vec<_>>>()?;
+        Ok(KeyPackages { one_use: List(one_use), last_resort: last_resort.then(|| make(true)).transpose()? })
+    }
+
+    /// Makes a group with only this device in it. The server does not know yet.
+    pub fn open(&mut self, db: &Connection, policy: &GroupPolicy) -> Res<GroupId> {
+        let id = policy.group_id()?;
+        let p = Provider::new(&self.crypto, db);
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(SUITE)
+            .capabilities(capabilities())
+            .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .max_past_epochs(PAST_EPOCHS)
+            .sender_ratchet_configuration(SenderRatchetConfiguration::new(64, 100_000))
+            .use_ratchet_tree_extension(false)
+            .with_group_context_extensions(policy.extensions()?)
+            .build();
+        let g = MlsGroup::new_with_group_id(&p, &self.me, &config, mls_id(id), self.me.credential()).map_err(mls)?;
+        let group_info = Blob(bytes(&g.export_group_info(p.crypto(), &self.me, false).map_err(mls)?)?);
+        let tree = Blob(bytes(&g.export_ratchet_tree())?);
+        self.live.insert(id, g);
+        db::put_group(db, id, State::Opening, 0)?;
+        let request = Request::CreateGroup(CreateGroup { group: id, group_info, tree, nonce: policy.nonce });
+        db::put_pending(db, id, [0; 16], &request, None).map(|()| id)
+    }
+
+    /// Prepares the commit with which this device comes in by itself, or comes back after losing the thread.
+    pub fn come_in(&mut self, db: &Connection, info: &JoinInfo) -> Res<()> {
+        let id = info.group;
+        let ticket = db::group(db, id)?.and_then(|r| r.ticket);
+        let ticket = ticket
+            .map(|t| Ticket::from_bytes(&t))
+            .transpose()
+            .map_err(|_| Error::No("a ticket that cannot be read"))?;
+        let evidence = Evidence { id: self.random(), ticket, leaves: List::default(), revocations: List::default() };
+        self.forget(db, id)?;
+        let p = Provider::new(&self.crypto, db);
+        let message = MlsMessageIn::tls_deserialize_exact_bytes(&info.group_info.0).map_err(mls)?;
+        let MlsMessageBodyIn::GroupInfo(group_info) = message.extract() else { return Err(Error::No("not a group")) };
+        let tree = RatchetTreeIn::tls_deserialize_exact_bytes(&info.tree.0).map_err(mls)?;
+        let builder = MlsGroup::external_commit_builder()
+            .with_ratchet_tree(tree)
+            .with_config(join_config())
+            .with_aad(evidence.to_bytes())
+            .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::Skip)
+            .verify_group(&p, group_info)
+            .map_err(mls)?;
+        let context = builder.group_context().clone();
+        let build = builder.build_group(&p, self.me.credential()).map_err(mls)?;
+        let (g, bundle) = build
+            .leaf_node_parameters(LeafNodeParameters::builder().with_capabilities(capabilities()).build())
+            .load_psks(p.storage())
+            .map_err(mls)?
+            .create_group_info(true)
+            .build(p.rand(), p.crypto(), &self.me, |_| true)
+            .map_err(mls)?
+            .finalize(&p)
+            .map_err(mls)?;
+        // Who is inside, and whether this is the group that its name says, before anything is written in it.
+        let all: Vec<Member> = Self::seats(&mut self.known, g.members())?.into_iter().map(|s| s.1).collect();
+        check_group(id, &context, &all)?;
+        let (commit, _, group_info) = bundle.into_messages();
+        let group_info = group_info.ok_or(Error::No("no way in for the next one"))?;
+        let request = Commit {
+            group: id,
+            id: evidence.id,
+            commit: Blob(bytes(&commit)?),
+            welcome: None,
+            group_info: Blob(bytes(&group_info)?),
+        };
+        self.live.insert(id, g);
+        db::put_group(db, id, State::Joining, 0)?;
+        db::put_pending(db, id, evidence.id, &Request::Commit(request), None)
+    }
+
+    /// Somebody let this device in.
+    pub fn welcomed(&mut self, db: &Connection, w: &Welcome) -> Res<()> {
+        let p = Provider::new(&self.crypto, db);
+        let message = MlsMessageIn::tls_deserialize_exact_bytes(&w.welcome.0).map_err(mls)?;
+        let MlsMessageBodyIn::Welcome(welcome) = message.extract() else { return Err(Error::No("not a welcome")) };
+        let tree = RatchetTreeIn::tls_deserialize_exact_bytes(&w.tree.0).map_err(mls)?;
+        let staged = StagedWelcome::build_from_welcome(&p, &join_config(), welcome)
+            .map_err(mls)?
+            .with_ratchet_tree(tree)
+            .replace_old_group()
+            .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::Skip)
+            .build()
+            .map_err(mls)?;
+        let all: Vec<Member> = Self::seats(&mut self.known, staged.members())?.into_iter().map(|s| s.1).collect();
+        check_group(w.group, staged.group_context(), &all)?;
+        self.live.insert(w.group, staged.into_group(&p).map_err(mls)?);
+        db::put_group(db, w.group, State::Active, w.seq)?;
+        self.settle(db, w.group)
+    }
+
+    /// A commit with one change. `None` when there is nothing left to change.
+    pub fn commit(
+        &mut self,
+        db: &Connection,
+        id: GroupId,
+        n: i64,
+        what: &Intent,
+        offered: &[ClaimedKeyPackage],
+        now: u64,
+    ) -> Res<Option<()>> {
+        let mut evidence =
+            Evidence { id: self.random(), ticket: None, leaves: List::default(), revocations: List::default() };
+        let p = Provider::new(&self.crypto, db);
+        let g = Self::load(&mut self.live, &p, id)?;
+        let seats = Self::seats(&mut self.known, g.members())?;
+        let policy = GroupPolicy::of(g.public_group().group_context())?;
+        let of = |a: &AccountId| {
+            seats.iter().filter(|s| s.1.account == *a).map(|s| LeafNodeIndex::new(s.0)).collect::<Vec<_>>()
+        };
+        let (mut adds, mut out, mut rules) = (Vec::new(), Vec::new(), None);
+        match what {
+            Intent::Renew => {}
+            Intent::Add(account) => {
+                for o in offered.iter().filter(|o| !seats.iter().any(|s| s.1.device == o.device)) {
+                    let k = KeyPackageIn::tls_deserialize_exact_bytes(&o.key_package.0).map_err(mls)?;
+                    let time = LeafNodeLifetimePolicy::VerifyAt(now / 1000);
+                    let Ok(k) = k.validate_with_lifetime_policy(p.crypto(), ProtocolVersion::Mls10, time) else {
+                        continue;
+                    };
+                    let leaf = k.leaf_node();
+                    // The server says whose it is; the account's own signature has to say the same.
+                    let m = Self::who(&mut self.known, leaf.credential(), leaf.signature_key().as_slice())?;
+                    if m == (Member { account: *account, device: o.device }) {
+                        adds.push(k);
+                    }
+                }
+                if adds.is_empty() {
+                    return Ok(None);
+                }
+            }
+            Intent::PutOut(account) => {
+                out = of(account);
+                let mut new = policy.clone();
+                if !new.banned.0.contains(account) {
+                    new.banned.0.push(*account);
+                } else if out.is_empty() {
+                    return Ok(None);
+                }
+                new.admins.0.retain(|a| a != account || !policy.is_owner(&self.me.member.account));
+                new.generation += 1;
+                rules = Some(new);
+            }
+            Intent::TakeOut(s) => {
+                let gone = seats.iter().find(|x| x.1.device == s.statement.device && x.1.account == s.account());
+                let Some(gone) = gone else { return Ok(None) };
+                out.push(LeafNodeIndex::new(gone.0));
+                evidence.revocations.0.push(s.clone());
+            }
+            Intent::LetGo(l) => {
+                let Some(who) = seats.iter().find(|s| s.1.device == l.device) else { return Ok(None) };
+                if who.1.account == self.me.member.account {
+                    return Ok(None); // a member cannot take itself out
+                }
+                out = of(&who.1.account);
+                evidence.leaves.0.push(l.clone());
+            }
+            Intent::SetRules(new) => {
+                if *new == policy {
+                    return Ok(None);
+                }
+                rules = Some(new.clone());
+            }
+        }
+        let mut b = g
+            .commit_builder()
+            .consume_proposal_store(false)
+            .force_self_update(true)
+            .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::VerifyAt(now / 1000))
+            .with_aad(evidence.to_bytes())
+            .propose_adds(adds)
+            .propose_removals(out);
+        if let Some(r) = rules {
+            b = b.propose_group_context_extensions(r.extensions()?).map_err(mls)?;
+        }
+        let bundle = b
+            .load_psks(p.storage())
+            .map_err(mls)?
+            .create_group_info(true)
+            .use_ratchet_tree_extension(false)
+            .build(p.rand(), p.crypto(), &self.me, |_| true)
+            .map_err(mls)?
+            .stage_commit(&p)
+            .map_err(mls)?;
+        let (commit, welcome, group_info) = bundle.into_messages();
+        let group_info = group_info.ok_or(Error::No("no way in for the next one"))?;
+        let request = Commit {
+            group: id,
+            id: evidence.id,
+            commit: Blob(bytes(&commit)?),
+            welcome: welcome.map(|w| bytes(&w).map(Blob)).transpose()?,
+            group_info: Blob(bytes(&group_info)?),
+        };
+        db::put_pending(db, id, evidence.id, &Request::Commit(request), Some(n))?;
+        Ok(Some(()))
+    }
+
+    /// Drops the commit that did not make it. What it was for stays.
+    pub fn undo_commit(&mut self, db: &Connection, id: GroupId) -> Res<()> {
+        let p = Provider::new(&self.crypto, db);
+        Self::load(&mut self.live, &p, id)?.clear_pending_commit(p.storage()).map_err(Error::Db)?;
+        db::drop_pending(db, id)
+    }
+
+    /// Closes the next messages that wait, and returns them with those already closed. Each one is closed once: what is
+    /// sent again is the same bytes.
+    pub fn seal(&mut self, db: &Connection, id: GroupId) -> Res<Vec<Sealed>> {
+        let mut q =
+            db.prepare_cached("SELECT n, id, content, sealed FROM outbox WHERE grp = ?1 ORDER BY n LIMIT ?2")?;
+        type Waiting = (i64, MessageId, Vec<u8>, Option<Vec<u8>>);
+        let rows = q.query_map(params![id.0, BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let rows: Vec<Waiting> = rows.collect::<Result<_, _>>()?;
+        let mut out = Vec::new();
+        for (n, message, content, sealed) in rows {
+            let sealed = match sealed {
+                Some(s) => s,
+                None => {
+                    let p = Provider::new(&self.crypto, db);
+                    let g = Self::load(&mut self.live, &p, id)?;
+                    g.set_aad(message.to_vec());
+                    let s = bytes(&g.create_message(&p, &self.me, &content).map_err(mls)?)?;
+                    db.execute("UPDATE outbox SET sealed = ?1 WHERE n = ?2", params![s, n])?;
+                    s
+                }
+            };
+            out.push(Sealed { id: message, bytes: Blob(sealed) });
+        }
+        Ok(out)
+    }
+
+    /// The next entry of the log of a group.
+    pub fn take(&mut self, db: &Connection, id: GroupId, e: &Entry, now: u64) -> Res<()> {
+        let Some(row) = db::group(db, id)?.filter(|r| r.state == State::Active && e.seq > r.cursor) else {
+            return Ok(());
+        };
+        if e.seq != row.cursor + 1 {
+            db::trouble(db, id, row.cursor + 1, "the server left out part of the log")?;
+        }
+        db.execute("UPDATE grp SET cursor = ?1 WHERE id = ?2", params![e.seq, id.0])?;
+        if e.is_commit {
+            self.take_commit(db, id, e)
+        } else {
+            self.take_message(db, id, e, now)
+        }
+    }
+
+    fn take_commit(&mut self, db: &Connection, id: GroupId, e: &Entry) -> Res<()> {
+        let mine = db::pending(db, id)?;
+        let p = Provider::new(&self.crypto, db);
+        let g = Self::load(&mut self.live, &p, id)?;
+        if let Some(m) = mine.as_ref().filter(|m| m.id == e.id) {
+            g.merge_pending_commit(&p).map_err(mls)?;
+            if let Some(n) = m.intent {
+                let q = "DELETE FROM intent WHERE n = ?1 RETURNING what";
+                let what: Option<Vec<u8>> = db.query_row(q, [n], |r| r.get(0)).optional()?;
+                if let Some(Ok(Intent::TakeOut(s))) = what.map(|w| Intent::from_bytes(&w)) {
+                    db::gone(db, id, s.statement.device)?;
+                }
+            }
+            db::drop_pending(db, id)?;
+            return self.settle(db, id);
+        }
+        let read = MlsMessageIn::tls_deserialize_exact_bytes(&e.bytes.0)
+            .map_err(mls)
+            .and_then(|m| m.try_into_protocol_message().map_err(mls));
+        let processed = match read {
+            Ok(m) => match g.process_message_with_lifetime_policy(
+                &p,
+                m,
+                LeafNodeLifetimePolicy::VerifyAt(e.accepted_at / 1000),
+            ) {
+                Ok(p) => Some(p),
+                Err(ProcessMessageError::StorageError(e)) => return Err(Error::Db(e)),
+                Err(ProcessMessageError::LibraryError(e)) => return Err(mls(e)),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        let Some(processed) = processed else {
+            // The rest of the group goes on without this device. It comes back in by itself.
+            return self.lost(db, id, e.seq, "a change that this device could not read");
+        };
+        let (sender, aad) = (processed.sender().clone(), processed.aad().to_vec());
+        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
+            return self.halt(db, id, e.seq, "not a commit");
+        };
+        let Ok(evidence) = Evidence::from_bytes(&aad) else {
+            return self.halt(db, id, e.seq, "a commit without its evidence");
+        };
+        let seats = Self::seats(&mut self.known, g.members())?;
+        let all: Vec<Member> = seats.iter().map(|s| s.1).collect();
+        let gone = db::gone_from(db, id)?;
+        let change = check_commit(&CommitView {
+            group: id,
+            context: g.public_group().group_context(),
+            members: &|i| seats.iter().find(|s| s.0 == i).map(|s| s.1),
+            all: &all,
+            sender: &sender,
+            staged: &staged,
+            evidence: &evidence,
+            accepted_at: e.accepted_at / 1000,
+            revoked: &|d| gone.contains(d),
+        });
+        if evidence.id != e.id {
+            return self.halt(db, id, e.seq, "a commit with another name inside");
+        }
+        if let Err(why) = change {
+            return self.halt(db, id, e.seq, &format!("a change that the rules of the group do not allow: {why}"));
+        }
+        if mine.is_some() {
+            g.clear_pending_commit(p.storage()).map_err(Error::Db)?;
+            db::drop_pending(db, id)?;
+        }
+        let out = staged.self_removed();
+        g.merge_staged_commit(&p, *staged).map_err(mls)?;
+        if out {
+            self.forget(db, id)?;
+            return db::put_group(db, id, State::Out, e.seq);
+        }
+        for s in &evidence.revocations.0 {
+            db::revoke(db, s)?;
+            db::gone(db, id, s.statement.device)?;
+        }
+        self.settle(db, id)
+    }
+
+    /// After any change: the rules are kept where the app reads them, and if a device is in the group that its account
+    /// has taken out, this one wants it gone. It is looked at here, and not when the news comes, because the news may
+    /// come before the group.
+    pub fn settle(&mut self, db: &Connection, id: GroupId) -> Res<()> {
+        let policy = self.policy(db, id)?;
+        db.execute("UPDATE grp SET policy = ?1 WHERE id = ?2", params![policy.to_bytes(), id.0])?;
+        let papers = db::revocations(db)?;
+        for m in self.members(db, id)? {
+            if let Some(s) = papers.get(&m.device).filter(|s| s.account() == m.account) {
+                want(db, id, &Intent::TakeOut(s.clone()), 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn take_message(&mut self, db: &Connection, id: GroupId, e: &Entry, now: u64) -> Res<()> {
+        let own = "UPDATE message SET seq = ?1, accepted_at = ?2 WHERE grp = ?3 AND id = ?4 AND device = ?5";
+        if db.execute(own, params![e.seq, e.accepted_at, id.0, e.id, self.me.member.device.0])? == 1 {
+            db.execute("DELETE FROM outbox WHERE id = ?1", [&e.id])?;
+            return Ok(());
+        }
+        let p = Provider::new(&self.crypto, db);
+        let g = Self::load(&mut self.live, &p, id)?;
+        let read = MlsMessageIn::tls_deserialize_exact_bytes(&e.bytes.0)
+            .map_err(mls)
+            .and_then(|m| m.try_into_protocol_message().map_err(mls));
+        let Ok(message) = read else { return db::trouble(db, id, e.seq, "a message that cannot be read") };
+        let processed = match g.process_message(&p, message) {
+            Ok(p) => p,
+            Err(ProcessMessageError::StorageError(e)) => return Err(Error::Db(e)),
+            Err(ProcessMessageError::LibraryError(e)) => return Err(mls(e)),
+            Err(_) => return db::trouble(db, id, e.seq, "a message that could not be opened"),
+        };
+        // OpenMLS has checked the signature against the leaf of that epoch, and that leaf was checked when it came in.
+        let statement = BasicCredential::try_from(processed.credential().clone()).ok();
+        let key = statement.and_then(|c| SignedStatement::from_bytes(c.identity()).ok()).map(|s| s.statement.device.0);
+        let who = key.and_then(|k| Self::who(&mut self.known, processed.credential(), &k).ok());
+        let Some(who) = who else { return db::trouble(db, id, e.seq, "a message from nobody") };
+        let policy = GroupPolicy::of(g.public_group().group_context())?;
+        let outside = processed.aad().to_vec();
+        let m = match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(m) => m,
+            // This device wrote it and does not remember: its database is an old copy, and writing on would use the
+            // same keys twice. It comes back in as new.
+            ProcessedMessageContent::OwnPrivateMessage => {
+                return self.lost(db, id, e.seq, "this device's memory is older than what it wrote");
+            }
+            _ => return db::trouble(db, id, e.seq, "not a message"),
+        };
+        let c = match Content::from_padded(&m.into_bytes()) {
+            Ok(c) if c.id == e.id && outside == e.id => c,
+            _ => return db::trouble(db, id, e.seq, "an envelope with another name inside"),
+        };
+        if !policy.may_write(&who.account) && c.kind != KIND_LEAVE {
+            return db::trouble(db, id, e.seq, "written by somebody who only reads here");
+        }
+        self.count(db, id, e.seq, who.device, c.counter)?;
+        if c.kind == KIND_LEAVE {
+            if let Some(l) = Leave::from_bytes(&c.body.0).ok().filter(|l| l.device == who.device && l.is_good(id)) {
+                want(db, id, &Intent::LetGo(l), now)?;
+            }
+            return Ok(());
+        }
+        let q = "INSERT INTO message(grp, id, device, account, counter, sent_at, accepted_at, seq, kind, body)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING";
+        db.execute(
+            q,
+            params![
+                id.0,
+                c.id,
+                who.device.0,
+                who.account.0,
+                c.counter,
+                c.sent_at,
+                e.accepted_at,
+                e.seq,
+                c.kind,
+                c.body.0
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Each device numbers what it writes in a group. A number that is missing is a message that somebody kept back.
+    fn count(&self, db: &Connection, id: GroupId, seq: u64, device: DeviceId, counter: u64) -> Res<()> {
+        let q = "SELECT counter FROM heard WHERE grp = ?1 AND device = ?2";
+        let last: Option<u64> = db.query_row(q, params![id.0, device.0], |r| r.get(0)).optional()?;
+        if last.is_some_and(|l| counter > l + 1) {
+            db::trouble(db, id, seq, "a message before this one did not arrive")?;
+        }
+        let q = "INSERT INTO heard VALUES(?1, ?2, ?3) ON CONFLICT DO UPDATE SET counter = max(counter, ?3)";
+        db.execute(q, params![id.0, device.0, counter])?;
+        Ok(())
+    }
+
+    /// An entry that fails every time cannot stop the ones behind it.
+    pub fn give_up(&mut self, db: &Connection, id: GroupId, e: &Entry) -> Res<()> {
+        self.live.remove(&id);
+        if e.is_commit {
+            return self.lost(db, id, e.seq, "a change that this device could not follow");
+        }
+        db.execute("UPDATE grp SET cursor = ?1 WHERE id = ?2", params![e.seq, id.0])?;
+        db::trouble(db, id, e.seq, "a message that could not be opened")
+    }
+
+    fn lost(&mut self, db: &Connection, id: GroupId, seq: u64, why: &str) -> Res<()> {
+        db::trouble(db, id, seq, why)?;
+        db::drop_pending(db, id)?;
+        self.forget(db, id)?;
+        db.execute("UPDATE outbox SET sealed = NULL WHERE grp = ?1", [&id.0])?;
+        db::put_group(db, id, State::Wanted, 0)
+    }
+    fn halt(&mut self, db: &Connection, id: GroupId, seq: u64, why: &str) -> Res<()> {
+        db::trouble(db, id, seq, why)?;
+        db::put_group(db, id, State::Halted, seq)
+    }
+}
+
+pub(crate) fn want(db: &Connection, id: GroupId, what: &Intent, when: u64) -> Res<()> {
+    let q = "INSERT INTO intent(grp, what, retry_at) VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING";
+    db.execute(q, params![id.0, what.to_bytes(), when])?;
+    Ok(())
+}
+/// Whether there is anybody else to read what is written here.
+pub(crate) fn has_readers(policy: &GroupPolicy, me: &Member, all: &[Member]) -> bool {
+    policy.kind != Kind::Dm || all.iter().any(|m| m.account != me.account)
+}
