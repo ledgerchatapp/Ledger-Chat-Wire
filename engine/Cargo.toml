@@ -1,0 +1,30 @@
+# Ledger Chat's own message engine (docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md). Only phase F0 so far: does OpenMLS with
+# the post-quantum suite run in a browser, how much does it weigh and how long does it take. Nothing here reaches the app.
+[workspace]
+resolver = "2"
+members = ["crates/wire-spike", "crates/wire-spike-wasm"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Exact versions: these five decide the bytes that travel (docs/wire/STATUS.md).
+[workspace.dependencies]
+openmls = { version = "=0.10.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "=0.5.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+
+[workspace.lints.rust]
+unused_must_use = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
