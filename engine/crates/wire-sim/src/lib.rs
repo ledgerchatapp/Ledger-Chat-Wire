@@ -66,6 +66,8 @@ struct Truth {
     /// Who was let into each channel.
     invited: BTreeMap<GroupId, BTreeSet<AccountId>>,
     banned: BTreeMap<GroupId, BTreeSet<AccountId>>,
+    /// The devices where it was said, for each of them.
+    banned_on: BTreeMap<(GroupId, AccountId), BTreeSet<DeviceId>>,
     left: BTreeMap<GroupId, BTreeSet<AccountId>>,
     /// Who was in each group when the server was put back from a copy, and the devices of its owner that knew.
     had: BTreeMap<GroupId, (BTreeSet<AccountId>, BTreeSet<DeviceId>)>,
@@ -488,6 +490,7 @@ impl World {
                 if who != me && self.owns(d, g) {
                     if let Some(()) = self.with(d, 0, |e| e.put_out(g, who)) {
                         self.truth.banned.entry(g).or_default().insert(who);
+                        self.truth.banned_on.entry((g, who)).or_default().insert(self.devices[d].id);
                     }
                 }
             }
@@ -623,6 +626,16 @@ impl World {
         Err("they never finish talking".into())
     }
 
+    /// Whether anybody who is in the group has it written that this person is out.
+    fn known_as_banned(&self, g: GroupId, who: AccountId) -> bool {
+        self.devices.iter().filter(|d| !d.revoked).any(|d| {
+            let chats = d.engine.as_ref().map(|e| e.chats().unwrap()).unwrap_or_default();
+            chats.iter().any(|c| {
+                c.group == g && c.state == State::Active && c.policy.as_ref().is_some_and(|p| p.banned.0.contains(&who))
+            })
+        })
+    }
+
     /// The laws of docs/protocol/WIRE_SPEC.md §9.
     pub fn check(&mut self) -> Result<(), Broken> {
         for g in self.groups.clone() {
@@ -681,7 +694,13 @@ impl World {
                 self.devices[d].engine = Some(e);
                 r.map_err(|e| format!("{e} (device {d}, group {g:?}, revoked {})", self.devices[d].revoked))?;
                 if s.until.is_none() {
-                    let banned = self.truth.banned.get(&g).is_some_and(|b| b.contains(&s.account));
+                    // What was said on a device that was put out of its account before it could send it, was said to nobody.
+                    // If it did reach the group, whoever is in it knows.
+                    let said = self.truth.banned_on.get(&(g, s.account));
+                    let banned = said.is_some_and(|on| {
+                        self.devices.iter().any(|d| !d.revoked && on.contains(&d.id))
+                            || self.known_as_banned(g, s.account)
+                    });
                     let channel = self.truth.invited.get(&g).is_some_and(|i| !i.contains(&s.account));
                     if banned || channel {
                         return Err(format!("L11: somebody is in {g:?} who should not be"));
