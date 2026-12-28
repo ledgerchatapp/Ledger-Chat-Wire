@@ -42,19 +42,24 @@ fn personal_sign(key: &AccountKey, text: &str) -> [u8; 65] {
     out
 }
 
-fn hello(n: usize) -> Hello {
-    Hello { server: Blob(b"test".to_vec()), challenge: [n as u8; 32] }
+fn hello(n: usize, now: u64) -> Hello {
+    Hello { server: Blob(b"test".to_vec()), challenge: [n as u8; 32], now }
 }
 /// Everybody connects and says what they have to say, and the person signs whatever is asked.
 fn run(s: &mut Server, all: &mut [&mut Phone], now: u64) {
+    run_with(s, all, now, &[]);
+}
+/// Each phone with its own clock, this much ahead of or behind the one of the server.
+fn run_with(s: &mut Server, all: &mut [&mut Phone], hour: u64, clocks: &[i64]) {
+    let clock = |n: usize| hour.saturating_add_signed(clocks.get(n).copied().unwrap_or(0));
     let mut waiting: Vec<(usize, FromServer)> = Vec::new();
     for (n, p) in all.iter_mut().enumerate() {
         p.app.opened(b"token".to_vec());
-        waiting.push((n, FromServer::Hello(hello(n))));
+        waiting.push((n, FromServer::Hello(hello(n, hour))));
     }
     for _ in 0..10_000 {
         for (n, m) in std::mem::take(&mut waiting) {
-            all[n].app.received(&m.to_bytes(), now).unwrap();
+            all[n].app.received(&m.to_bytes(), clock(n)).unwrap();
         }
         for (n, p) in all.iter_mut().enumerate() {
             for note in p.app.news() {
@@ -64,15 +69,15 @@ fn run(s: &mut Server, all: &mut [&mut Phone], now: u64) {
                 }
                 p.news.push(note);
             }
-            for bytes in p.app.outgoing(now).unwrap() {
+            for bytes in p.app.outgoing(clock(n)).unwrap() {
                 match FromDevice::from_bytes(&bytes).unwrap() {
                     FromDevice::Auth(a) => {
-                        assert!(a.is_for(&hello(n)));
+                        assert!(a.is_for(&hello(n, hour)));
                         s.who.insert(n, a.device);
                         waiting.push((n, FromServer::Ready));
                     }
                     FromDevice::Ask(a) => {
-                        let (response, notices) = s.service.handle(&mut s.db, s.who[&n], a.request, now).unwrap();
+                        let (response, notices) = s.service.handle(&mut s.db, s.who[&n], a.request, hour).unwrap();
                         waiting.push((n, FromServer::Answer(Answer { n: a.n, response })));
                         for (d, p) in notices {
                             waiting.extend(
@@ -153,6 +158,62 @@ fn two_people_and_a_second_device() {
     assert_eq!(tablet.ask("me", json!({}))["in"], false);
 }
 
+/// A server that cannot cope says «not now». Asked again at once by everybody, it never would.
+#[test]
+fn told_not_now_it_waits_and_then_goes_on() {
+    let (mut s, mut a, mut b) = (Server::default(), phone(1, 1), phone(2, 2));
+    run(&mut s, &mut [&mut a, &mut b], NOW);
+    let dm = a.ask("openPrivate", json!({ "account": account_of(&b) }));
+    a.ask("send", json!({ "group": dm, "text": "hello" }));
+    a.app.opened(b"token".to_vec());
+    a.app.received(&FromServer::Hello(hello(0, NOW)).to_bytes(), NOW).unwrap();
+    a.app.outgoing(NOW).unwrap();
+    a.app.received(&FromServer::Ready.to_bytes(), NOW).unwrap();
+    a.app.news();
+    let (mut asked, mut at) = (0, NOW);
+    while at < NOW + 120_000 {
+        for bytes in a.app.outgoing(at).unwrap() {
+            let FromDevice::Ask(ask) = FromDevice::from_bytes(&bytes).unwrap() else { panic!("out of turn") };
+            asked += 1;
+            let answer = Answer { n: ask.n, response: Response::Refused(Refusal::Busy) };
+            a.app.received(&FromServer::Answer(answer).to_bytes(), at).unwrap();
+        }
+        assert!(!a.app.news().iter().any(|n| n["kind"] == "idle"), "it has not finished, it is waiting");
+        // It says when to come back, and never that it is already late.
+        let next = a.app.wake_at().unwrap();
+        assert!(next > at && next <= at + 30_000, "{}", next - at);
+        at = next;
+    }
+    assert!((6..=16).contains(&asked), "{asked} times in two minutes");
+    // The server copes again. The clock of the phone went back meanwhile, and it does not wait for that either.
+    run(&mut s, &mut [&mut a, &mut b], NOW - 3_600_000);
+    assert_eq!(b.texts(&dm), ["hello"]);
+    assert!(a.app.wake_at().is_none_or(|w| w > NOW));
+}
+
+/// A phone whose clock is a year ahead, or a year behind (W21).
+#[test]
+fn a_clock_that_is_wrong_by_a_year_does_not_leave_anybody_without_messages() {
+    const YEAR: i64 = 365 * 86_400_000;
+    for clocks in [[YEAR, 0], [-YEAR, 0], [0, YEAR], [0, -YEAR], [YEAR, -YEAR]] {
+        let (mut s, mut a, mut b) = (Server::default(), phone(1, 1), phone(2, 2));
+        run_with(&mut s, &mut [&mut a, &mut b], NOW, &clocks);
+        let dm = a.ask("openPrivate", json!({ "account": account_of(&b) }));
+        a.ask("send", json!({ "group": dm, "text": "hello" }));
+        run_with(&mut s, &mut [&mut a, &mut b], NOW + 60_000, &clocks);
+        b.ask("send", json!({ "group": dm, "text": "and hello" }));
+        run_with(&mut s, &mut [&mut a, &mut b], NOW + 120_000, &clocks);
+        assert_eq!((a.texts(&dm).len(), b.texts(&dm).len()), (2, 2), "{clocks:?}");
+        // In a group one is let in by somebody else, with keys that say until when they are good.
+        let group = a.ask("openGroup", json!({ "people": [account_of(&b)], "name": "Garzas" }));
+        a.ask("send", json!({ "group": group, "text": "all of you" }));
+        for t in 3..9 {
+            run_with(&mut s, &mut [&mut a, &mut b], NOW + t * 60_000, &clocks);
+        }
+        assert_eq!(b.texts(&group), ["all of you"], "{clocks:?}");
+    }
+}
+
 #[test]
 fn a_group_with_its_name_and_its_admins() {
     let mut s = Server::default();
@@ -202,7 +263,7 @@ fn a_signature_of_somebody_else_lets_nobody_in() {
     let mut ana = phone(1, 1);
     ana.key = account(2);
     ana.app.opened(b"t".to_vec());
-    for m in [FromServer::Hello(hello(0)), FromServer::Ready] {
+    for m in [FromServer::Hello(hello(0, NOW)), FromServer::Ready] {
         ana.app.received(&m.to_bytes(), NOW).unwrap();
     }
     let asked = ana.app.outgoing(NOW).unwrap();

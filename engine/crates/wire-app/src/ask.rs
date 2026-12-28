@@ -75,6 +75,7 @@ impl App {
 
     /// One question or one order. What an order starts goes on by itself: [`App::news`] says how it ends.
     pub fn call(&mut self, name: &str, a: &Value, now: u64) -> Result<Value, Fail> {
+        let now = self.hour(now);
         // These, also before the device is in.
         match name {
             "me" => {

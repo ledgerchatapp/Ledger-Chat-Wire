@@ -12,13 +12,13 @@ pub const MAX_MESSAGE: usize = 516 * 1024;
 pub const MAX_ANSWER: usize = 4 << 20;
 pub const MAX_KEY_PACKAGE: usize = 8 * 1024;
 pub const MAX_ENTRIES: usize = 256;
-pub const MAX_BATCH: usize = 32;
+pub const MAX_BATCH: usize = 8;
 pub const MAX_GROUPS: usize = 10_000;
 pub const MAX_KEY_PACKAGES: usize = 50;
 /// Entries that a device names at once to find where its past and the server's part.
 pub const MAX_PLACES: usize = 512;
-/// The largest request or answer there is.
-pub const MAX_FRAME: usize = 32 << 20;
+/// The largest request or answer there is: a batch of messages, or a commit with its welcome and the way in, and what goes around.
+pub const MAX_FRAME: usize = 5 << 20;
 
 pub type MessageId = [u8; 16];
 

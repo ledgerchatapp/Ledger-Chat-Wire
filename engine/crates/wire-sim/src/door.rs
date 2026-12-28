@@ -17,7 +17,10 @@ fn main() {
     let (service, mut db) = (Service::default(), MemDb::default());
     let mut copy = db.clone();
     let mut who: BTreeMap<u64, Option<DeviceId>> = BTreeMap::new();
-    let hello = |c: u64| Hello { server: Blob(b"test".to_vec()), challenge: [c as u8; 32] };
+    let clock = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    // Made once for each connection: what is signed has to be the same that was said.
+    let start = clock();
+    let hello = |c: u64| Hello { server: Blob(b"test".to_vec()), challenge: [c as u8; 32], now: start };
     for line in std::io::stdin().lock().lines() {
         let q: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let c = q["c"].as_u64().unwrap_or(0);
@@ -46,7 +49,7 @@ fn main() {
                         out.push((c, Some(FromServer::Ready)));
                     }
                     (FromDevice::Ask(a), Some(device)) => {
-                        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+                        let now = clock();
                         let (response, notices) = service.handle(&mut db, device, a.request, now).unwrap();
                         out.push((c, Some(FromServer::Answer(Answer { n: a.n, response }))));
                         for (d, p) in notices {

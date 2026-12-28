@@ -9,49 +9,23 @@
 //! signs its way in, answers when it is asked if it is there, and comes back if it is cut. A real device costs far more to
 //! this program than to the server, so this is how to see many of them without measuring this program.
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use k256::ecdsa::SigningKey as AccountKey;
-use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use rusqlite::Connection;
 use std::sync::{
     atomic::{AtomicUsize, Ordering::Relaxed},
     Arc, Mutex,
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use wire_core::{Engine, Setup};
-use wire_sim::{randomness, sign, Rng};
+use wire_sim::{
+    net::{keys, now, token},
+    randomness, sign, Rng,
+};
 use wire_types::*;
 
 type Fault = Box<dyn std::error::Error + Send + Sync>;
-
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
-}
-fn token_key() -> SigningKey {
-    SigningKey::from_slice(&[7; 32]).unwrap()
-}
-fn keys() -> String {
-    let p = token_key().verifying_key().to_sec1_point(false);
-    format!(
-        r#"{{"keys":[{{"kty":"EC","crv":"P-256","kid":"load","x":"{}","y":"{}"}}]}}"#,
-        B64.encode(p.x().unwrap()),
-        B64.encode(p.y().unwrap())
-    )
-}
-fn token(a: AccountId) -> Vec<u8> {
-    let t = now() / 1000;
-    let head = B64.encode(r#"{"alg":"ES256","kid":"load"}"#);
-    let claims = B64.encode(format!(
-        r#"{{"iss":"https://ledgerchat.org","aud":"wire","iat":{t},"exp":{},"acc":"{}"}}"#,
-        t + 600,
-        hex(&a.0)
-    ));
-    let body = format!("{head}.{claims}");
-    let s: Signature = token_key().sign(body.as_bytes());
-    format!("{body}.{}", B64.encode(s.to_bytes())).into_bytes()
-}
 
 struct Shared {
     urls: Vec<String>,

@@ -90,14 +90,15 @@ pub trait Tx {
     fn belongs(&mut self, account: AccountId, group: GroupId) -> Stored<bool>;
     /// Each with the name of its last entry.
     fn groups_of(&mut self, account: AccountId) -> Stored<Vec<(GroupHead, MessageId)>>;
-    /// Accounts with a device still in the group that no longer speaks for them.
-    fn gone(&mut self, group: GroupId) -> Stored<Vec<AccountId>>;
+    /// In the groups of this person, accounts with a device still there that no longer speaks for them. All at once: one
+    /// question for each group would be thousands for whoever has thousands.
+    fn gone_of(&mut self, account: AccountId) -> Stored<Vec<(GroupId, AccountId)>>;
 
     /// Its number is the hour, or one more than the last: a server put back from a copy never gives again a number that
     /// a device already confirmed.
     fn add_welcome(&mut self, device: DeviceId, w: &NewWelcome<'_>, now_ms: u64) -> Stored<()>;
     /// Whether this device has a welcome to this group that it has not taken.
     fn has_welcome(&mut self, device: DeviceId, group: GroupId) -> Stored<bool>;
-    /// Drops the ones up to `after` and gives the next.
+    /// Drops the ones up to `after` and gives the next: as many as fit in an answer, and one at least.
     fn welcomes(&mut self, device: DeviceId, after: u64, limit: usize) -> Stored<Vec<Welcome>>;
 }

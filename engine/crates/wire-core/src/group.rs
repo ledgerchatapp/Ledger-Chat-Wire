@@ -22,7 +22,6 @@ use wire_types::{wire_enum, wire_struct, Commit, GroupId, KeyPackages, Welcome, 
 /// Epochs whose keys are kept for what was sealed just before a renewal. The server uses the same number.
 const PAST_EPOCHS: usize = 5;
 const KEY_PACKAGE_DAYS: u64 = 84;
-const BATCH: usize = 8;
 
 wire_enum! {
     /// A change that this device wants. It stays until a commit with it is in the group, whatever happens to the first try.
@@ -407,7 +406,8 @@ impl Tools {
         let mut q =
             db.prepare_cached("SELECT n, id, content, sealed FROM outbox WHERE grp = ?1 ORDER BY n LIMIT ?2")?;
         type Waiting = (i64, MessageId, Vec<u8>, Option<Vec<u8>>);
-        let rows = q.query_map(params![id.0, BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let rows =
+            q.query_map(params![id.0, MAX_BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         let rows: Vec<Waiting> = rows.collect::<Result<_, _>>()?;
         let mut out = Vec::new();
         for (n, message, content, sealed) in rows {
