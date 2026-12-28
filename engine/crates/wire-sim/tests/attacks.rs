@@ -641,6 +641,46 @@ fn whoever_came_in_with_an_invitation_comes_in_again() {
     assert_eq!(b.wake_at().unwrap(), None);
 }
 
+/// Somebody came into a channel with an invitation on one device. The other one knows that they are in, and the server goes back to
+/// before that: it is not let in. When the first one comes in again the server says so, and the other one follows, on the same
+/// connection.
+#[test]
+fn a_device_that_was_not_let_in_follows_another_of_its_person() {
+    let mut s = Server::default();
+    let (mut a, mut b) = (engine(1), engine(2));
+    s.honest(&mut [&mut a, &mut b]);
+    let setup = Setup::open(Connection::open_in_memory().unwrap(), randomness(78)).unwrap();
+    let mut chain = b.chain().to_vec();
+    chain.push(sign(&account(2), setup.statement(address_of(account(2).verifying_key()), &chain, NOW).unwrap()));
+    let mut b2 = setup.admit(&chain).unwrap();
+    s.honest(&mut [&mut b2]);
+    let g = a.open_channel().unwrap();
+    s.honest(&mut [&mut a]);
+    let copy = s.db.clone();
+    let link = SigningKey::from_bytes(&[9; 32]);
+    let i = a.invite(g, Audience::Link(link.verifying_key().to_bytes()), NOW / 1000 + 86_400).unwrap();
+    b.accept(&Ticket::for_link(i, &link, b.me().device)).unwrap();
+    s.honest(&mut [&mut b]);
+    // It hears of the group and asks for it when the server has gone back.
+    b2.connected();
+    while !b2.chats().unwrap().iter().any(|c| c.group == g && c.state == State::Wanted) {
+        let r = b2.next_request(NOW).unwrap().expect("something to ask");
+        let answer = s.ask(b2.me().device, r.clone());
+        b2.handle(&r, answer, NOW).unwrap();
+    }
+    s.put_back(&copy);
+    s.honest(&mut [&mut b2]);
+    assert_eq!((state(&b2, g), troubles(&b2)), (State::Out, vec!["this device was not let in".to_string()]));
+    s.honest(&mut [&mut b]);
+    assert_eq!(state(&b, g), State::Active);
+    b2.heard(&Push::Group(GroupHead { group: g, last_seq: 1 })).unwrap();
+    while let Some(r) = b2.next_request(NOW).unwrap() {
+        let answer = s.ask(b2.me().device, r.clone());
+        b2.handle(&r, answer, NOW).unwrap();
+    }
+    assert_eq!(state(&b2, g), State::Active);
+}
+
 /// The owner of a channel puts somebody out on one device. Another device of theirs, that is not in yet and does not know whose
 /// the channel is, says that they leave. They stay, and whoever was put out goes.
 #[test]
