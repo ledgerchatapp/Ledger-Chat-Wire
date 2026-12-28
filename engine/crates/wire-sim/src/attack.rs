@@ -337,6 +337,7 @@ async fn one_person_gives_hard_work(p: &Place, rng: &mut Rng) -> Try {
             format!("the group was not made: {}. Out is {out:?}, next try {when:?}, {why:?}", inside.len()).into()
         );
     }
+    let inside = inside.len();
     me.engine.change_rules(group, |r| r.members_invite = !r.members_invite)?;
     let bad = loop {
         match me.engine.next_request(now())?.ok_or("no change")? {

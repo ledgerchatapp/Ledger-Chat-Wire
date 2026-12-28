@@ -145,6 +145,8 @@ struct Ask {
     behind: BTreeMap<GroupId, Want>,
     /// The groups that the server lost are looked for on each connection, whatever their hour is.
     seek: bool,
+    /// The groups that the server spoke of while this device was coming into them.
+    told: BTreeSet<GroupId>,
 }
 impl Ask {
     fn chain(&mut self, a: AccountId) {
@@ -345,8 +347,15 @@ impl Engine {
             Push::Account(a) => self.ask.chain(*a),
             Push::Group(h) => {
                 self.saw(h);
-                if db::group(clean(&self.db)?, h.group)?.is_none() {
-                    self.ask.groups.raise();
+                match db::group(clean(&self.db)?, h.group)? {
+                    None => self.ask.groups.raise(),
+                    // It was not let in before, and somebody of this person is in now.
+                    Some(r) if r.state == State::Out && r.cursor == 0 => self.ask.groups.raise(),
+                    // Perhaps the same, and the answer to this device has not come yet.
+                    Some(r) if matches!(r.state, State::Wanted | State::Joining) => {
+                        self.ask.told.insert(h.group);
+                    }
+                    Some(_) => {}
                 }
             }
         }
@@ -1157,6 +1166,8 @@ impl Engine {
             match r {
                 Response::Refused(Refusal::WelcomeWaiting) => self.ask.welcomes.raise(),
                 Response::Accepted(_) => self.ask.behind(g), // something may have been said since
+                Response::Refused(Refusal::EpochMoved | Refusal::WentBack) => {}
+                _ if self.ask.told.remove(&g) => self.ask.groups.raise(),
                 _ => {}
             }
             return self.step(|db, t| {

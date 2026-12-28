@@ -65,8 +65,11 @@ The name of a private chat depends only on the two people, so there cannot be tw
 | let in somebody new | the owner and the admins; members too if the rules say so |
 | put somebody out | the owner and the admins; an admin only by the owner; the owner by nobody |
 | change the rules | the owner and the admins; the list of admins, only the owner |
+| leave | anybody, except the owner of a channel |
 
 Putting somebody out takes out all of their devices, writes their name among those who do not come back and raises the generation, all in the same commit. Anything less is refused.
+
+The owner of a channel does not leave it: without them nobody could let in, put out or open it again. Their notice of leaving is refused by the device, by the others and by the server. It could be sent by mistake, from a second device of theirs that was not in yet and did not know whose the channel is.
 
 **Evidence.** Every commit carries, in its open and signed part, its name and what allows it: a ticket, the signed notice of somebody who leaves, or the statement with which an account took a device out. So the server and every member decide on the same facts.
 
@@ -127,7 +130,7 @@ Then the devices are ahead of the server, and it does not know. They notice, eac
 2. **How far.** Every device keeps the names of what it read in the last 30 days. It sends them, newest first, and the server answers which is the last that it has (`Common`). The opening of a group is its entry 0, so that two groups opened with one name are told apart.
 3. **What it wrote** after that point goes again, in its order, with the same names. Who already had it keeps one.
 4. **The group.** If no change of the group was lost, nothing else happens: the keys are still good. If one was, the device comes in again by itself from what the server has. If the server does not have the group at all, a person whose name is in it opens it again.
-5. **Putting it right.** Each device remembers who was in the group and its rules. The owner and the admins ask again for what is missing: they put out whoever had been put out, let in whoever had come in, and set the rules. Statements that take a device out of its account are told again by anybody who has them.
+5. **Putting it right.** Whoever came into a channel with an invitation looks for it again when it is not there: after a minute, five, half an hour, and then four times a day for a month. The owner may not know of them, and the invitation is still good. Each device remembers who was in the group and its rules. The owner and the admins ask again for what is missing: they put out whoever had been put out, let in whoever had come in, and set the rules. Statements that take a device out of its account are told again by anybody who has them.
 6. **Silence until then.** While somebody that a device saw go is inside again, it says nothing there. And what was written for the people of before is not sent to anybody new: it stays in sight as not arrived, and the person decides.
 
 What cannot be saved: what others write, with the keys from before, between the return of the server and that of a device that had lost a change. It is minutes, and the device says so. And if nobody who had read something comes back, it is lost with the server.
@@ -174,7 +177,7 @@ The way in that a commit leaves for the next one has a key that only members can
 9. What was written is somewhere that the person can see: sent, waiting or refused.
 10. Two people have one private chat.
 11. Nobody is in a group without being allowed.
-12. In one world of each three the server is lost and put back from an old copy, once or several times, and all of the above still holds. Whoever was in a group is in it again, if a device of its owner remembers.
+12. In one world of each three the server is lost and put back from an old copy, once or several times, and all of the above still holds. Whoever was in a group is in it again, if a device of its owner remembers, or if they came in with an invitation that is still good.
 13. All of that holds if the program dies at any point of any write, or the disk fails there and the program goes on.
 
 `engine/mutants.py` removes the protections one at a time and checks that some law breaks.
