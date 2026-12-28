@@ -228,7 +228,7 @@ async fn nobody_reads_the_answers(p: &Place, rng: &mut Rng) -> Try {
     })
     .await?;
     // Two answers of theirs at a time, and what the six that read the database have in their hands.
-    if most > 80 {
+    if most > 40 {
         return Err(format!("one person who does not read made the server keep {most} MB").into());
     }
     // One alone, who does not take anything for a minute, is let go.
