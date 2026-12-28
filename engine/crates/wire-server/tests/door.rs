@@ -29,16 +29,21 @@ fn a_token_of_the_web_app_opens_the_door() {
 fn the_way_to_the_database_is_closed_unless_it_is_said() {
     use wire_server::pg::Database;
     let at = |mode: &str| format!("postgres://wire:x@db.example/wire{mode}");
-    assert!(Database::new(at(""), None).is_err());
-    assert!(Database::new(at("?sslmode=prefer"), None).is_err());
-    assert!(Database::new(at("?sslmode=require"), None).is_err());
-    assert!(Database::new(at("?sslmode=disable"), None).is_ok());
+    let new = |url: &str, authority| Database::new(url, authority).is_ok();
+    assert!(!new(&at(""), None));
+    assert!(!new(&at("?sslmode=prefer"), None));
+    assert!(!new(&at("?sslmode=require"), None));
+    assert!(new(&at("?sslmode=disable"), None));
     for bad in ["", "hello", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"] {
-        assert!(Database::new(at("?sslmode=require"), Some(bad)).is_err(), "{bad}");
+        assert!(!new(&at("?sslmode=require"), Some(bad)), "{bad}");
     }
     let good = include_str!("fixtures/authority.crt");
-    assert!(Database::new(at("?sslmode=require"), Some(good)).is_ok());
-    for mode in ["", "?sslmode=prefer", "?sslmode=disable"] {
-        assert!(Database::new(at(mode), Some(good)).is_err(), "{mode}");
+    // An address that says nothing, as the ones of fly.io, is encrypted all the same. One that says no is a mistake.
+    for mode in ["", "?sslmode=prefer", "?sslmode=require"] {
+        assert!(new(&at(mode), Some(good)), "{mode}");
     }
+    assert!(!new(&at("?sslmode=disable"), Some(good)));
+    // Through a pooler the notices between servers are lost, and nothing would say so.
+    assert!(!new("postgres://wire:x@pgbouncer.abc.flympg.net/wire", Some(good)));
+    assert!(new("postgres://wire:x@direct.abc.flympg.net/wire", Some(good)));
 }

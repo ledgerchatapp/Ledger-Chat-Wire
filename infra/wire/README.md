@@ -2,52 +2,40 @@
 
 `engine/crates/wire-server` over PostgreSQL. It puts the messages of each group in order, checks its changes and keeps sealed envelopes. What it can see and what it cannot is in [`docs/protocol/WIRE_SPEC.md`](../../docs/protocol/WIRE_SPEC.md), section 8.
 
-**Status, 27 December 2026: nothing of this is deployed, and the app does not use it.** The XMTP backend on fly.io (root `fly.toml`) stays as plan B until 15 January.
+**Status, 28 December 2026: nothing of this is deployed, and the app does not use it.** The XMTP backend on fly.io (root `fly.toml`) stays as plan B until 15 January.
 
 ## What it reads
 
 | Variable | Secret | What it is |
 |---|---|---|
-| `WIRE_DATABASE_URL` | yes | PostgreSQL 16 or later, by its **direct** address: through a pooler the notices between machines are lost. It ends in `sslmode=require` |
-| `WIRE_DATABASE_CA` | no | The certificate of the authority that signed the one of the database. Without it the server only starts if the address says `sslmode=disable` |
+| `WIRE_DATABASE_URL` | yes | PostgreSQL 16 or later, by its **direct** address: through a pooler the notices between machines are lost, and the server refuses one that starts by `pgbouncer.` |
+| `WIRE_DATABASE_CA` | no | `system`, for a certificate that every system knows, or the certificate of the authority that signed it. With it the connection is always encrypted, whatever the address says. Without it the server only starts if the address says `sslmode=disable` |
 | `WIRE_TOKEN_KEYS` | no | The public keys of the web app: the content of `public.jwks.json`. Without one there is no server |
 | `WIRE_ISSUER`, `WIRE_ORIGINS`, `WIRE_NAME` | no | Who signs the tokens, which pages may connect, and the name that devices sign with. In `fly.toml` |
 | `WIRE_KEEP_DAYS` | no | Days that an envelope is kept. 90 |
-| `WIRE_WORKERS` | no | Connections to the database on each machine, and one more that listens. 8 |
+| `WIRE_WORKERS` | no | Connections to the database on each machine, and one more that listens. 8 if nobody says it; 6 in `fly.toml` |
 
 In the web app: `WIRE_JWT_PRIVATE_JWK`, secret, the content of `private.jwk.json`. Without it `/api/wire/token` answers 503.
 
-## First time: for the operator
+## First time, and every new version: for the operator
 
-Nobody does this without the operator: it costs money and it is their account.
+Nobody does this without the operator: it costs money and it is their account. From the repository, with Node.js 22, `fly` and its session open (`fly auth login`):
 
 ```sh
-# 1. The key, outside the repository. It is not printed.
-node scripts/wire/new-key.mjs ../wire-keys
-
-# 2. The app and its database, in Frankfurt. Not the ones of XMTP.
-fly apps create ledgerchat-wire
-fly mpg create --name ledgerchat-wire-db --region fra
-
-# 3. What the server needs. The address is the direct one, ending in ?sslmode=require
-fly secrets set -a ledgerchat-wire --stage \
-  WIRE_DATABASE_URL="…" \
-  WIRE_DATABASE_CA="$(cat database-authority.pem)" \
-  WIRE_TOKEN_KEYS="$(cat ../wire-keys/public.jwks.json)"
-
-# 4. Two machines.
-fly deploy engine --config infra/wire/fly.toml --dockerfile infra/wire/Dockerfile
-fly scale count 2 -a ledgerchat-wire
+node scripts/wire/deploy.mjs           # makes what is missing and puts the version of this repository
+node scripts/wire/deploy.mjs --check   # changes nothing: what there is, and whether the server answers
 ```
 
-Then `WIRE_JWT_PRIVATE_JWK` on Railway, with the content of `../wire-keys/private.jwk.json`, and delete that file.
+It says what it will make and what it costs, and waits for a yes. If it is cut, the same order goes on from there. It makes the app, a database, the key of the tokens (in the folder `ledgerchat-wire-keys` of your user, never in the repository) and two machines, and it checks that the server greets from outside. The last step is by hand: `WIRE_JWT_PRIVATE_JWK` on Railway, with the content of `private.jwk.json`, and delete that file.
 
-**Not verified:** whether Fly Managed Postgres gives the certificate of its authority. If it does not, there are two ways out, and the operator chooses: a PostgreSQL of our own on fly.io, or `sslmode=disable` inside their private network, which fly.io encrypts by itself between machines.
+**The database.** It starts in the Developer plan of Fly Managed Postgres (4 $ a month in December 2026), which is enough for the tests: 20 connections, 5 GB, and one copy a day that is kept for one day. **Before people come in** move it to Basic (38 $ and storage) from the dashboard: copies of ten days. Then `WIRE_WORKERS` can go back to 8.
+
+**Its certificate.** Checked on 28 December 2026 in fly.io's own forum, not yet by us: the direct address shows a certificate for its own name, signed by an authority that every system knows. That is what `WIRE_DATABASE_CA = "system"` asks for. A new database takes about fifteen minutes to have it, and the server waits.
 
 ## Is it well?
 
 ```sh
-fly logs -a ledgerchat-wire          # {"what":"ready"} once per machine
+fly logs -a ledgerchat-wire          # {"what":"ready"} once per machine. "waiting for the database" says why
 fly checks list -a ledgerchat-wire
 ```
 

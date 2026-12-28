@@ -44,31 +44,46 @@ fn ready(mut c: Client) -> Stored<Client> {
 #[cfg(feature = "server")]
 #[derive(Clone)]
 pub struct Database {
-    url: String,
+    at: postgres::Config,
     tls: Option<tokio_postgres_rustls::MakeRustlsConnect>,
 }
+/// The authorities that every system knows, in the image of the server (infra/wire/Dockerfile).
+#[cfg(feature = "server")]
+const KNOWN: &str = "/etc/ssl/certs/ca-certificates.crt";
 #[cfg(feature = "server")]
 impl Database {
-    /// With the certificate of an authority, the connection is encrypted and only a database that shows one signed by it
+    /// With the certificate of an authority, or with `system` for the ones that every system knows, the connection is always
+    /// encrypted, whatever the address says or leaves out, and only a database that shows its own name signed by one of them
     /// will do. Without it, the address has to say `sslmode=disable`: nobody ends up in the clear by forgetting something.
-    pub fn new(url: String, authority: Option<&str>) -> Result<Self, String> {
-        use postgres::config::SslMode;
+    pub fn new(url: &str, authority: Option<&str>) -> Result<Self, String> {
+        use postgres::config::{Host, SslMode};
         use rustls::pki_types::{pem::PemObject, CertificateDer};
-        let asked: postgres::Config = url.parse().map_err(|_| "the address of the database cannot be read")?;
-        let Some(pem) = authority else {
-            return match asked.get_ssl_mode() {
-                SslMode::Disable => Ok(Self { url, tls: None }),
+        let mut at: postgres::Config = url.parse().map_err(|_| "the address of the database cannot be read")?;
+        if at.get_hosts().iter().any(|h| matches!(h, Host::Tcp(name) if name.starts_with("pgbouncer."))) {
+            return Err(
+                "that is the address of a pooler, where the notices between servers are lost: the direct one".into()
+            );
+        }
+        let Some(authority) = authority else {
+            return match at.get_ssl_mode() {
+                SslMode::Disable => Ok(Self { at, tls: None }),
                 _ => Err("without WIRE_DATABASE_CA the address of the database has to say sslmode=disable".into()),
             };
         };
-        if asked.get_ssl_mode() != SslMode::Require {
-            return Err("with WIRE_DATABASE_CA the address of the database has to say sslmode=require".into());
+        if at.get_ssl_mode() == SslMode::Disable {
+            return Err("WIRE_DATABASE_CA is there, and the address of the database says sslmode=disable".into());
         }
+        at.ssl_mode(SslMode::Require);
         let mut roots = rustls::RootCertStore::empty();
-        for c in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-            roots
-                .add(c.map_err(|_| "WIRE_DATABASE_CA is not a certificate")?)
-                .map_err(|_| "a certificate of no use")?;
+        if authority.trim() == "system" {
+            let known = CertificateDer::pem_file_iter(KNOWN).map_err(|_| format!("there is no {KNOWN}"))?;
+            roots.add_parsable_certificates(known.filter_map(Result::ok));
+        } else {
+            for c in CertificateDer::pem_slice_iter(authority.as_bytes()) {
+                roots
+                    .add(c.map_err(|_| "WIRE_DATABASE_CA is not a certificate")?)
+                    .map_err(|_| "a certificate of no use")?;
+            }
         }
         if roots.is_empty() {
             return Err("WIRE_DATABASE_CA has no certificate".into());
@@ -78,14 +93,31 @@ impl Database {
             .map_err(|_| "no TLS 1.3")?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Ok(Self { url, tls: Some(tokio_postgres_rustls::MakeRustlsConnect::new(how)) })
+        Ok(Self { at, tls: Some(tokio_postgres_rustls::MakeRustlsConnect::new(how)) })
     }
     pub fn connect(&self) -> Stored<Client> {
-        match &self.tls {
-            None => connect(&self.url),
-            Some(tls) => ready(Client::connect(&self.url, tls.clone())?),
-        }
+        let c = match &self.tls {
+            None => self.at.connect(NoTls),
+            Some(tls) => self.at.connect(tls.clone()),
+        };
+        ready(c.map_err(|e| StoreError(why(&e)))?)
     }
+}
+
+/// Why a connection could not be opened. Nothing has been written yet, so its text can be told, and the operator needs it: a name
+/// that is not found, a certificate that is not the one, a wrong password. It never has the password.
+#[cfg(feature = "server")]
+fn why(e: &postgres::Error) -> String {
+    let mut text = e.to_string();
+    let mut next = std::error::Error::source(e);
+    while let Some(e) = next {
+        let more = e.to_string();
+        if !text.contains(&more) {
+            text = format!("{text}: {more}");
+        }
+        next = e.source();
+    }
+    text
 }
 
 /// Once a day at least: makes the days to come, and drops the ones that are over.
