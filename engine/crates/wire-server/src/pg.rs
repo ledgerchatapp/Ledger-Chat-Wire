@@ -2,6 +2,8 @@
 
 use crate::store::*;
 use postgres::{Client, NoTls, Row, Transaction};
+#[cfg(feature = "server")]
+use std::time::Duration;
 use wire_types::*;
 
 const DAY_MS: u64 = 86_400_000;
@@ -37,6 +39,10 @@ fn ready(mut c: Client) -> Stored<Client> {
     t.execute("SELECT pg_advisory_xact_lock(7739)", &[])?;
     t.batch_execute(include_str!("schema.sql"))?;
     t.commit()?;
+    // Nobody keeps the others waiting: what takes longer is undone, and asked again.
+    c.batch_execute(
+        "SET lock_timeout = '5s'; SET statement_timeout = '15s'; SET idle_in_transaction_session_timeout = '30s'",
+    )?;
     Ok(c)
 }
 
@@ -59,6 +65,13 @@ impl Database {
         use postgres::config::{Host, SslMode};
         use rustls::pki_types::{pem::PemObject, CertificateDer};
         let mut at: postgres::Config = url.parse().map_err(|_| "the address of the database cannot be read")?;
+        // A database that has moved to another machine does not say goodbye. Without this the one that listens would find
+        // out two hours later, and until then nobody here would be told that something came for them.
+        at.connect_timeout(Duration::from_secs(10))
+            .tcp_user_timeout(Duration::from_secs(30))
+            .keepalives_idle(Duration::from_secs(30))
+            .keepalives_interval(Duration::from_secs(10))
+            .keepalives_retries(3);
         if at.get_hosts().iter().any(|h| matches!(h, Host::Tcp(name) if name.starts_with("pgbouncer."))) {
             return Err(
                 "that is the address of a pooler, where the notices between servers are lost: the direct one".into()
@@ -315,9 +328,10 @@ impl Tx for PgTx<'_> {
         };
         rows.iter().map(group).collect()
     }
-    fn gone(&mut self, group: GroupId) -> Stored<Vec<AccountId>> {
-        let q = "SELECT DISTINCT s.account FROM seat s JOIN device d ON d.id = s.device WHERE s.grp = $1 AND s.until_seq IS NULL AND NOT d.active";
-        self.0.query(q, &[&&group.0[..]])?.iter().map(|r| Ok(AccountId(id(r, 0)?))).collect()
+    fn gone_of(&mut self, account: AccountId) -> Stored<Vec<(GroupId, AccountId)>> {
+        let q = "SELECT DISTINCT s.grp, s.account FROM person p JOIN seat s ON s.grp = p.grp JOIN device d ON d.id = s.device
+                 WHERE p.account = $1 AND s.until_seq IS NULL AND NOT d.active ORDER BY s.grp, s.account";
+        self.0.query(q, &[&&account.0[..]])?.iter().map(|r| Ok((GroupId(id(r, 0)?), AccountId(id(r, 1)?)))).collect()
     }
     fn add_welcome(&mut self, device: DeviceId, w: &NewWelcome<'_>, now_ms: u64) -> Stored<()> {
         let q = "WITH d AS (UPDATE device SET welcomes = greatest(welcomes + 1, $6) WHERE id = $1 RETURNING welcomes)
@@ -331,11 +345,14 @@ impl Tx for PgTx<'_> {
     }
     fn welcomes(&mut self, device: DeviceId, after: u64, limit: usize) -> Stored<Vec<Welcome>> {
         self.0.execute("DELETE FROM welcome WHERE device = $1 AND number <= $2", &[&&device.0[..], &n(after)])?;
-        let q = "SELECT number, grp, seq, bytes, tree FROM welcome WHERE device = $1 ORDER BY number LIMIT $2";
+        let q = "SELECT number, grp, seq, bytes, tree FROM (
+                   SELECT *, sum(size) OVER (ORDER BY number) AS so_far FROM (
+                     SELECT *, length(bytes) + length(tree) AS size FROM welcome WHERE device = $1 ORDER BY number LIMIT $2) w) t
+                 WHERE so_far <= $3 OR so_far = size ORDER BY number";
         let row = |r: &Row| {
             let (welcome, tree) = (Blob(r.try_get(3)?), Blob(r.try_get(4)?));
             Ok(Welcome { number: u(r, 0)?, group: GroupId(id(r, 1)?), seq: u(r, 2)?, welcome, tree })
         };
-        self.0.query(q, &[&&device.0[..], &(limit as i64)])?.iter().map(row).collect()
+        self.0.query(q, &[&&device.0[..], &(limit as i64), &(MAX_ANSWER as i64)])?.iter().map(row).collect()
     }
 }

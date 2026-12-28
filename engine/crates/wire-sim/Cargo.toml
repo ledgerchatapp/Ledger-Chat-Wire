@@ -18,6 +18,11 @@ path = "src/load.rs"
 required-features = ["load"]
 
 [[bin]]
+name = "wire-attack"
+path = "src/attack.rs"
+required-features = ["load"]
+
+[[bin]]
 name = "wire-door"
 path = "src/door.rs"
 required-features = ["door"]

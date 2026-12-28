@@ -9,6 +9,9 @@ wire_struct! {
         /// Its name. A device signs it, so what it signs for one server is no use on another.
         pub server: Blob<100>,
         pub challenge: [u8; 32],
+        /// Milliseconds since 1970, by the clock of the server. There are phones with another year, and the keys that a device
+        /// leaves say until when they are good.
+        pub now: u64,
     }
     /// Two keys for one door: the token says that the person is signed in to Ledger Chat, and the signature that this is
     /// one of their devices. With one of them alone nobody comes in.

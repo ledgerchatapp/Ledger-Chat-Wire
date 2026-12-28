@@ -830,6 +830,10 @@ impl Engine {
         let known = !matches!(answer, Response::Refused(_)) && !matches!(asked, Request::Register(_));
         self.unknown = if known { 0 } else { self.unknown };
         match (asked, answer) {
+            // Too many keys of the same person, or of too many. That can take an hour, and the rest does not wait for it.
+            (Request::ClaimKeyPackages(_), Response::Refused(Refusal::TooMany)) => {
+                self.claim.take().map_or(Ok(()), |(_, n, _)| self.later(n, now_ms))
+            }
             (_, Response::Refused(Refusal::Busy | Refusal::TooMany)) => Ok(()),
             (Request::Register(_), Response::Done) => {
                 self.ask.register = false;

@@ -4,6 +4,9 @@
 //! repeats, delays and reorders; a disk that stops answering in the middle of a write; a program that dies there; and
 //! clocks that do not agree. After each run everything is left in peace for a while, and then the laws are checked.
 
+#[cfg(feature = "load")]
+pub mod net;
+
 use ed25519_dalek::SigningKey;
 use k256::ecdsa::SigningKey as AccountKey;
 use rusqlite::Connection;

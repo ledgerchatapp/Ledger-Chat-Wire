@@ -2,7 +2,7 @@
 
 `engine/crates/wire-server` over PostgreSQL. It puts the messages of each group in order, checks its changes and keeps sealed envelopes. What it can see and what it cannot is in [`docs/protocol/WIRE_SPEC.md`](../../docs/protocol/WIRE_SPEC.md), section 8.
 
-**Status, 28 December 2026: nothing of this is deployed, and the app does not use it.** The XMTP backend on fly.io (root `fly.toml`) stays as plan B until 15 January.
+**Status, 28 December 2026: deployed by the operator (`wss://ledgerchat-wire.fly.dev/`), and the app does not use it.** The XMTP backend on fly.io (root `fly.toml`) stays as plan B until 15 January.
 
 ## What it reads
 
@@ -24,6 +24,7 @@ Nobody does this without the operator: it costs money and it is their account. F
 ```sh
 node scripts/wire/deploy.mjs           # makes what is missing and puts the version of this repository
 node scripts/wire/deploy.mjs --check   # changes nothing: what there is, and whether the server answers
+node scripts/wire/deploy.mjs --test-copy https://…   # the same, and a test copy of the app can connect (docs/wire/COPIA_DE_PRUEBA.md)
 ```
 
 It says what it will make and what it costs, and waits for a yes. If it is cut, the same order goes on from there. It makes the app, a database, the key of the tokens (in the folder `ledgerchat-wire-keys` of your user, never in the repository) and two machines, and it checks that the server greets from outside. The last step is by hand: `WIRE_JWT_PRIVATE_JWK` on Railway, with the content of `private.jwk.json`, and delete that file.
@@ -39,7 +40,7 @@ fly logs -a ledgerchat-wire          # {"what":"ready"} once per machine. "waiti
 fly checks list -a ledgerchat-wire
 ```
 
-The counters are on port 9464, inside: `wire_connected_devices`, `wire_requests_total`, `wire_refused_total` (a wrong token or signature), `wire_busy_total` (full: more workers or another machine) and `wire_database_errors_total`.
+The counters are on port 9464, inside: `wire_connected_devices`, `wire_requests_total`, `wire_refused_total` (a wrong token or signature), `wire_busy_total` (full: more workers or another machine), `wire_too_many_total` (somebody asks for more than what one person may take, `docs/protocol/WIRE_SPEC.md` section 7: a few are normal, many are somebody trying) and `wire_database_errors_total`.
 
 ## Changing the key
 

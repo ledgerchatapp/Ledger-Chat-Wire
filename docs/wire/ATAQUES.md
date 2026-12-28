@@ -1,0 +1,52 @@
+# Lo que se ha intentado contra nuestro motor
+
+Son los 22 ataques de la parte 9 de `docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md`. Cada fila dice qué prueba lo intenta. Es una revisión nuestra: no sustituye a la de alguien de fuera. Al 28 de diciembre de 2026.
+
+**De un vistazo:** 16 intentados y sin abrir, 3 a medias y 3 sin probar con este motor. Con estos seis, y sin móviles de verdad, la puerta del 15 de enero **no está cumplida**.
+
+| # | Ataque | Estado | Dónde se prueba |
+|---|---|---|---|
+| W1 | El servidor mete un dispositivo suyo en un chat | Aguanta | `a_stranger_let_in_by_the_server_stops_everybody` |
+| W2 | El servidor da una clave falsa de un contacto | Aguanta | `a_device_nobody_vouches_for_does_not_come_in` |
+| W3 | El servidor enseña dispositivos distintos a cada persona | **A medias.** No puede inventarlos, pero sí callar una baja. El registro público que lo descubriría está decidido y sin hacer (`WIRE_SPEC.md` §12) | |
+| W4 | Dos cambios a la vez | Aguanta | El simulador, ley 5, y `two_new_devices_at_once` |
+| W5 | Un cambio mal hecho | Aguanta. Quien no puede seguirlo vuelve a entrar solo | `a_broken_change_is_overcome`, `one_person_gives_hard_work` |
+| W6 | Mandar sin permiso | Aguanta | `the_rules_change_only_by_who_may`, `an_admin_invites_and_a_member_does_not` |
+| W7 | Callar, repetir o desordenar | **A medias.** Un hueco se ve, y lo repetido no sale. Si calla todo a partir de un punto, no se distingue del silencio | `a_message_kept_back_is_noticed`, `a_message_given_twice_is_seen_once` |
+| W8 | Un expulsado que vuelve | Aguanta | `who_was_put_out_does_not_come_back`, `a_device_taken_out_does_not_come_back_with_the_copy` |
+| W9 | Invitación caducada, de otro grupo o de otra persona | Aguanta | `coming_in_alone` |
+| W10 | Papeles falsos en la puerta | Aguanta, 15 maneras | `bad_papers` |
+| W11 | Agotar las claves o los dispositivos de alguien | Aguanta: uno solo coge 12 de 20, y siempre queda la de reserva | `the_keys_of_a_person_run_out`, `a_full_account_makes_room_from_the_new_device` |
+| W12 | Mensajes enormes o sin sentido | Aguanta | `strangers_fill_the_memory`, `one_person_fills_the_memory`, `nobody_reads_the_answers`, `rubbish` |
+| W13 | Copiar los ficheros del navegador | Aguanta. Quien se lleva el perfil entero, desbloqueado, sí puede leer, y la especificación lo dice (§11) | `engine/spike/store-run.mjs`, `test/wire/page` |
+| W14 | Volver a una copia vieja del dispositivo | Aguanta | `an_old_copy_of_the_database_is_noticed` |
+| W15 | Dos ventanas a la vez | Aguanta | `test/wire/tabs.test.ts` |
+| W16 | Mensajes de control inventados | **Sin probar con este motor** | |
+| W17 | Una prueba G7 de otra persona | **Sin probar con este motor** | |
+| W18 | Buscar a alguien en los registros | Aguanta | `the_log_says_who` |
+| W19 | Deducir por tiempos y tamaños | **A medias.** Está escrito qué se deduce (§8). No se tapa | |
+| W20 | Una pieza cambiada | Aguanta: versiones exactas, `cargo deny` y dos compilaciones que tienen que salir iguales | `.github/workflows/wire-engine.yml` |
+| W21 | El reloj del móvil un año mal | Aguanta desde hoy | `a_clock_that_is_wrong_by_a_year_does_not_leave_anybody_without_messages` |
+| W22 | Tirar la web | **Sin probar.** Por diseño, quien está dentro sigue entre doce y catorce horas | |
+
+Además, de la auditoría: la base de datos que se corta o no deja escribir (V-24), cuarenta conexiones de una persona (V-18), una página ajena (V-06), el chat de otros (V-05) y un dispositivo retirado mientras está conectado (V-04).
+
+## Lo que encontraron
+
+Nadie usaba todavía el servidor. Todo está cerrado, con su prueba.
+
+- **Sesenta conexiones sin cuenta le hacían gastar 1,3 GB**, y la máquina de Fly tiene 512 MB. Ahora, nada: hasta que alguien dice quién es, solo puede mandar 24 KB.
+- **Una sola persona podía hacer lo mismo** mandando a medias (1,7 GB), sin recoger lo que pedía (351 MB), abriendo 400 conexiones o pidiendo sin parar.
+- **Un grupo de más de 51 dispositivos no podía escribir.** El aviso entre las dos máquinas no cabía en lo que admite PostgreSQL, que rechazaba todo. El simulador no lo veía: sus grupos son pequeños.
+- **Un móvil con el año equivocado no podía entrar en grupos.** El servidor dice ahora la hora al saludar.
+- **Si el servidor contestaba «ahora no», los móviles repetían al instante**, todos a la vez. Ahora esperan, cada vez más.
+- **Con la base de datos caída, se cortaba a todo el mundo cada medio segundo.** Ahora, una vez, cuando vuelve.
+
+## Repetirlo
+
+```bash
+cd engine
+WIRE_DATABASE_URL="host=127.0.0.1 user=postgres password=wire dbname=wire sslmode=disable" ./attack-the-server.sh
+```
+
+También en cada cambio del motor, en GitHub: «Rules, attacks and simulations».

@@ -4,6 +4,8 @@
  *
  *   node scripts/wire/deploy.mjs           the first time it makes everything; after that it puts the new version
  *   node scripts/wire/deploy.mjs --check   changes nothing: says what is there and whether the server answers
+ *   node scripts/wire/deploy.mjs --test-copy https://…   the same, and also the pages of a test copy of the app can connect
+ *                                          (docs/wire/COPIA_DE_PRUEBA.md). Without it, the next time they no longer can
  *
  * It needs Node.js 22 and `fly` with the session open, and nothing installed in the repository. It says what it is going to make
  * and what it costs, and does nothing until the operator writes SI. It can be cut and run again: it goes on from where it was.
@@ -21,9 +23,23 @@ export const APP = 'ledgerchat-wire', DB = `${APP}-db`, OLD = 'ledgerchat-xmtp',
 const HOST = process.env.WIRE_HOST ?? `wss://${APP}.fly.dev/`;
 const KEYS = process.env.WIRE_KEYS_FOLDER ?? path.join(os.homedir(), 'ledgerchat-wire-keys');
 const looking = process.argv.includes('--check');
+const CONFIG = path.join(root, 'infra/wire/fly.toml');
+/** What --name says, or nothing. */
+const option = (name) => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1] ?? ''; };
 
 class Stop extends Error {}
 const stop = (text) => { throw new Stop(text); };
+/** Which pages may connect, for this deployment alone. The ones of ledgerchat.org always; those of a test copy, if it is said. */
+function pagesOf(copy) {
+  if (copy === undefined) return [];
+  let u;
+  try { u = new URL(copy); } catch { u = null; }
+  if (!u || u.protocol !== 'https:' || u.origin !== copy.replace(/\/$/, '')) {
+    stop('Detrás de --test-copy va la dirección de la copia de prueba, y nada más: https://…');
+  }
+  const ours = /WIRE_ORIGINS = "([^"]+)"/.exec(fs.readFileSync(CONFIG, 'utf8'))[1];
+  return ['--env', `WIRE_ORIGINS=${ours},${u.origin}`];
+}
 const say = (text = '') => console.log(text);
 
 /** `fly`, wherever its installer left it. A test puts its own with FLY, as a program of Node.js. */
@@ -56,7 +72,7 @@ const get = (o, ...names) => names.reduce((v, n) => v?.[Object.keys(v).find((k) 
 /** Whether the server greets with its own name, through the public door. Nothing is sent to it. */
 async function greets(ms = 15_000) {
   if (typeof WebSocket === 'undefined') return stop('Hace falta Node.js 22 o posterior.');
-  const name = /WIRE_NAME = "([^"]+)"/.exec(fs.readFileSync(path.join(root, 'infra/wire/fly.toml'), 'utf8'))[1];
+  const name = /WIRE_NAME = "([^"]+)"/.exec(fs.readFileSync(CONFIG, 'utf8'))[1];
   return new Promise((ok) => {
     const ws = new WebSocket(HOST);
     const end = (v) => { clearTimeout(late); ws.close(); ok(v); };
@@ -68,6 +84,7 @@ async function greets(ms = 15_000) {
 }
 
 async function main() {
+  const copy = option('--test-copy'), pages = pagesOf(copy);
   command = findFly();
   if (!ask(['auth', 'whoami'], { quiet: true }).ok) stop('Abre la sesión con «fly auth login» y repite.');
   // The options that keep the password of the database off the screen are recent.
@@ -77,8 +94,7 @@ async function main() {
 
   const apps = json(['apps', 'list'], 'leer tus aplicaciones');
   const named = (n) => apps.find((a) => get(a, 'name') === n);
-  const at = process.argv.indexOf('--org');
-  const org = at > 0 ? process.argv[at + 1] : get(named(APP) ?? named(OLD), 'organization', 'slug');
+  const org = option('--org') ?? get(named(APP) ?? named(OLD), 'organization', 'slug');
   if (!org) stop('No sé en qué organización de fly.io hacerlo. Repite con «--org nombre» («fly orgs list» las enseña).');
   const app = Boolean(named(APP));
   const db = () => json(['mpg', 'list', '--org', org], 'leer tus bases de datos').find((d) => get(d, 'name') === DB);
@@ -103,6 +119,7 @@ async function main() {
   } else {
     say('Todo está creado. Voy a poner la versión de este repositorio, máquina a máquina. No añade coste.');
   }
+  if (copy !== undefined) say(`También podrá conectarse la copia de prueba: ${copy}`);
   say('La app no cambia: la gente sigue en XMTP hasta que se encienda el interruptor.');
   const line = readline.createInterface({ input: process.stdin, output: process.stdout });
   const answer = await line.question('\nEscribe SI para seguir: ');
@@ -130,7 +147,7 @@ async function main() {
   say('\n4. El servidor. Se compila en fly.io: la primera vez, unos diez minutos.');
   say('   La base recién creada puede tardar un cuarto de hora en dar su certificado. El servidor la espera solo.');
   // Whole paths: fly goes into the folder of the program before it looks for the other two.
-  const deployed = show(['deploy', path.join(root, 'engine'), '--config', path.join(root, 'infra/wire/fly.toml'), '--dockerfile', path.join(root, 'infra/wire/Dockerfile'), '--remote-only', '--wait-timeout', '20m']);
+  const deployed = show(['deploy', path.join(root, 'engine'), '--config', CONFIG, '--dockerfile', path.join(root, 'infra/wire/Dockerfile'), '--remote-only', '--wait-timeout', '20m', ...pages]);
   if (!deployed) stop(`El servidor no ha arrancado. Mira por qué con «fly logs -a ${APP} --no-tail» y pásame lo que diga: no lleva contraseñas.`);
   must(['scale', 'count', '2', '-a', APP, '--yes'], 'dejar dos máquinas');
 

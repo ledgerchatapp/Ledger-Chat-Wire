@@ -131,13 +131,16 @@ impl Service {
                 Response::Entries(Entries { group: f.group, entries: List(entries), more })
             }
             Request::ListGroups => {
-                let mut all = Vec::new();
-                for (head, last) in tx.groups_of(account)? {
-                    let mut gone = tx.gone(head.group)?;
-                    gone.truncate(16);
-                    all.push(GroupState { head, last, gone: List(gone) });
+                let mut gone = std::collections::BTreeMap::<_, Vec<_>>::new();
+                for (group, who) in tx.gone_of(account)? {
+                    gone.entry(group).or_default().push(who);
                 }
-                Response::Groups(List(all))
+                let all = tx.groups_of(account)?.into_iter().map(|(head, last)| {
+                    let mut gone = gone.remove(&head.group).unwrap_or_default();
+                    gone.truncate(16);
+                    GroupState { head, last, gone: List(gone) }
+                });
+                Response::Groups(List(all.collect()))
             }
             Request::GetJoinInfo(group) => {
                 let row = self.visible(tx, group, me, true)?;

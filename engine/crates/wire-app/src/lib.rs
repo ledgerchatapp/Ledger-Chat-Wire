@@ -33,6 +33,9 @@ enum Link {
 
 /// How often the owner of an old group looks whether somebody who was in it has come.
 const LOOK_FOR_THEM_MS: u64 = 3_600_000;
+/// A server that says «not now» is asked again after this, then twice as long, and so on.
+const FIRST_PAUSE_MS: u64 = 250;
+const LONGEST_PAUSE_MS: u64 = 30_000;
 
 pub struct App {
     address: Address,
@@ -41,6 +44,11 @@ pub struct App {
     out: VecDeque<Vec<u8>>,
     n: u32,
     asked: Option<(u32, Request)>,
+    /// How many times in a row the server said «not now», and until when nothing is asked.
+    not_now: (u32, u64),
+    /// How much the clock of this device is ahead of the server's, or behind if it is less than zero. Everything that has an
+    /// hour in here has the server's: what this device signs, what it leaves for others and what it writes.
+    ahead: i64,
     notes: Vec<Value>,
     out_of_account: bool,
     /// Connected, and with nothing left to ask: what the server has is here.
@@ -82,6 +90,8 @@ impl App {
             out,
             n: 0,
             asked: None,
+            not_now: (0, 0),
+            ahead: 0,
             notes: Vec::new(),
             out_of_account: false,
             carry: false,
@@ -129,7 +139,14 @@ impl App {
 
     /// Something that the server said. After an error, close the socket and open another.
     pub fn received(&mut self, bytes: &[u8], now_ms: u64) -> Result<(), Fail> {
-        match FromServer::from_bytes(bytes).map_err(text)? {
+        let said = FromServer::from_bytes(bytes).map_err(text)?;
+        if let FromServer::Hello(h) = &said {
+            let ahead = i64::try_from(i128::from(now_ms) - i128::from(h.now)).unwrap_or(0);
+            // Less than a minute is the way that the greeting has come, and clocks as they are.
+            self.ahead = if ahead.unsigned_abs() > 60_000 { ahead } else { 0 };
+        }
+        let now_ms = self.hour(now_ms);
+        match said {
             FromServer::Hello(hello) => {
                 let Link::Open(token) = std::mem::replace(&mut self.link, Link::Shown) else {
                     return Err("a greeting out of turn".into());
@@ -169,6 +186,16 @@ impl App {
     }
 
     fn answered(&mut self, asked: &Request, answer: Response, now_ms: u64) -> Result<(), Fail> {
+        if matches!(answer, Response::Refused(Refusal::Busy | Refusal::TooMany)) {
+            // Asking again at once, all of them, is what keeps a server that cannot cope from coping. Half of the wait is by
+            // chance, or they would all come back at the same instant.
+            let wait = (FIRST_PAUSE_MS << self.not_now.0.min(10)).min(LONGEST_PAUSE_MS);
+            let chance =
+                self.device().map_or(0, |d| u64::from(u16::from_le_bytes([d.0[0], d.0[1]])) ^ u64::from(self.n));
+            self.not_now = (self.not_now.0 + 1, now_ms + wait / 2 + chance % (wait / 2 + 1));
+        } else {
+            self.not_now = (0, 0);
+        }
         match &mut self.who {
             Who::New(_, known) => {
                 match (asked, answer) {
@@ -203,8 +230,9 @@ impl App {
 
     /// What has to be sent now.
     pub fn outgoing(&mut self, now_ms: u64) -> Result<Vec<Vec<u8>>, Fail> {
+        let now_ms = self.hour(now_ms);
         self.look_at_news();
-        if self.is_on() && self.asked.is_none() {
+        if self.is_on() && self.asked.is_none() && !self.waits(now_ms) {
             let me = self.account();
             let hour = self.carry || self.carry_at.is_some_and(|at| at <= now_ms);
             if let (true, Who::In(e)) = (hour, &mut self.who) {
@@ -226,6 +254,9 @@ impl App {
                 self.notes.push(json!({ "kind": "idle" }));
             }
             self.idle = idle;
+            if next.is_none() {
+                self.not_now = (0, 0);
+            }
             if let Some(request) = next {
                 self.n = self.n.wrapping_add(1);
                 self.out.push_back(FromDevice::Ask(Ask { n: self.n, request: request.clone() }).to_bytes());
@@ -235,8 +266,23 @@ impl App {
         self.look_at_news();
         Ok(self.out.drain(..).collect())
     }
+    /// The server said «not now» a moment ago. If the clock of the phone goes back, it does not wait for ever.
+    fn waits(&self, now_ms: u64) -> bool {
+        now_ms < self.not_now.1 && self.not_now.1 - now_ms <= LONGEST_PAUSE_MS
+    }
     /// When to ask for [`Self::outgoing`] again although nothing comes.
     pub fn wake_at(&self) -> Option<u64> {
+        // By the clock of the device, which is the one that will wake it.
+        self.wakes().map(|at| at.saturating_add_signed(self.ahead))
+    }
+    /// The hour of the server, from that of this device.
+    pub(crate) fn hour(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_add_signed(self.ahead.saturating_neg())
+    }
+    fn wakes(&self) -> Option<u64> {
+        if self.is_on() && self.asked.is_none() && self.not_now.0 > 0 {
+            return Some(self.not_now.1);
+        }
         match &self.who {
             Who::In(e) if self.is_on() && self.asked.is_none() => {
                 e.wake_at().ok().flatten().into_iter().chain(self.carry_at).min()

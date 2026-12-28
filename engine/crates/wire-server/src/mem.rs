@@ -146,10 +146,14 @@ impl Tx for MemDb {
         let all = ids.filter_map(|g| self.groups.get(&g));
         Ok(all.map(|g| (GroupHead { group: g.id, last_seq: g.last_seq }, g.last)).collect())
     }
-    fn gone(&mut self, group: GroupId) -> Stored<Vec<AccountId>> {
-        let seats = self.seats(group)?;
-        let out = seats.iter().filter(|s| s.until.is_none() && !self.devices.get(&s.device).is_some_and(|d| d.1));
-        Ok(out.map(|s| s.account).collect::<BTreeSet<_>>().into_iter().collect())
+    fn gone_of(&mut self, account: AccountId) -> Stored<Vec<(GroupId, AccountId)>> {
+        let mut all = BTreeSet::new();
+        for (head, _) in self.groups_of(account)? {
+            let seats = self.seats(head.group)?;
+            let out = seats.iter().filter(|s| s.until.is_none() && !self.devices.get(&s.device).is_some_and(|d| d.1));
+            all.extend(out.map(|s| (head.group, s.account)));
+        }
+        Ok(all.into_iter().collect())
     }
     fn add_welcome(&mut self, device: DeviceId, w: &NewWelcome<'_>, now_ms: u64) -> Stored<()> {
         self.welcome_number = now_ms.max(self.welcome_number + 1);
@@ -163,6 +167,12 @@ impl Tx for MemDb {
     }
     fn welcomes(&mut self, device: DeviceId, after: u64, limit: usize) -> Stored<Vec<Welcome>> {
         self.welcomes.retain(|(d, n), _| *d != device || *n > after);
-        Ok(self.welcomes.range((device, 0)..=(device, u64::MAX)).take(limit).map(|(_, w)| w.clone()).collect())
+        let mut size = 0;
+        let mine = self.welcomes.range((device, 0)..=(device, u64::MAX)).take(limit).map(|(_, w)| w);
+        let fits = mine.enumerate().take_while(|(i, w)| {
+            size += w.welcome.0.len() + w.tree.0.len();
+            *i == 0 || size <= MAX_ANSWER
+        });
+        Ok(fits.map(|(_, w)| w.clone()).collect())
     }
 }

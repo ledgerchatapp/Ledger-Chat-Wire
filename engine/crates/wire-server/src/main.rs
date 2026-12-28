@@ -1,6 +1,9 @@
 //! The server of the messages: `wire-server`. Everything comes from the environment; see infra/wire/README.md.
 
+mod limits;
+
 use futures_util::{SinkExt, StreamExt};
+use limits::{Counted, People, Person};
 use rand_core::{OsRng, TryRngCore};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -9,7 +12,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request as Http, Response as HttpResponse};
-use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
+use tokio_tungstenite::tungstenite::protocol::{
+    frame::{
+        coding::{Data, OpCode},
+        Frame,
+    },
+    WebSocketConfig,
+};
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 use wire_server::{gate::Gate, pg, store::Tx, Service};
 use wire_types::*;
 
@@ -19,8 +29,12 @@ const PER_SECOND: f64 = 30.0;
 const QUEUE: usize = 1_024;
 const PING_EVERY: Duration = Duration::from_secs(25);
 const SILENCE: Duration = Duration::from_secs(70);
-/// PostgreSQL takes 8,000 bytes in one notice.
-const NOTICES_AT_ONCE: usize = 60;
+/// A connection lasts this and up to two hours more, by chance. Then the device brings a new token: whoever was signed out
+/// of the web app is out of here too in the end, and if the web app is down there are hours to put it back.
+const LIFE: Duration = Duration::from_secs(12 * 3_600);
+/// PostgreSQL takes less than 8,000 bytes in one notice, and refuses the whole transaction if there are more. Written in
+/// hexadecimal, a byte is two.
+const NOTICE: usize = 7_900 / 2;
 
 type Fault = Box<dyn std::error::Error + Send + Sync>;
 
@@ -41,6 +55,7 @@ struct Counters {
     refused: AtomicU64,
     requests: AtomicU64,
     busy: AtomicU64,
+    too_many: AtomicU64,
     database_errors: AtomicU64,
     pushes: AtomicU64,
 }
@@ -49,6 +64,7 @@ struct Job {
     device: DeviceId,
     account: AccountId,
     request: Request,
+    who: Arc<Person>,
     done: oneshot::Sender<Response>,
 }
 
@@ -88,6 +104,7 @@ struct Shared {
     origins: Vec<String>,
     jobs: std_mpsc::SyncSender<Job>,
     hub: Hub,
+    people: People,
     count: Counters,
 }
 
@@ -109,7 +126,12 @@ fn work(db: &pg::Database, jobs: &Mutex<std_mpsc::Receiver<Job>>, shared: &Share
                 }
             },
         }
-        .map(|c| transact(c, &service, &job));
+        .map(|c| {
+            let start = Instant::now();
+            let done = transact(c, &service, &job);
+            job.who.worked(start.elapsed());
+            done
+        });
         let response = match answer {
             Some(Ok(r)) => r,
             other => {
@@ -147,22 +169,42 @@ fn transact(
         tx.0.rollback()?;
         return Ok(response);
     }
-    for some in notices.chunks(NOTICES_AT_ONCE) {
-        let bytes: Vec<u8> =
-            some.iter().flat_map(|(d, p)| [d.to_bytes(), Blob::<100>(p.to_bytes()).to_bytes()].concat()).collect();
-        tx.0.execute("SELECT pg_notify('wire', $1)", &[&hex(&bytes)])?;
+    for some in in_notices(&notices) {
+        tx.0.execute("SELECT pg_notify('wire', $1)", &[&hex(&some)])?;
     }
     tx.0.commit()?;
     Ok(response)
 }
 
+/// Whatever the size of the group, no notice is larger than what fits in one.
+fn in_notices(all: &[wire_server::Notice]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for (d, p) in all {
+        let one = [d.to_bytes(), Blob::<100>(p.to_bytes()).to_bytes()].concat();
+        match out.last_mut().filter(|last| last.len() + one.len() <= NOTICE) {
+            Some(last) => last.extend(one),
+            None => out.push(one),
+        }
+    }
+    out
+}
+
 /// What any of the machines did reaches the devices of this one.
 fn listen(db: &pg::Database, shared: &Shared) {
     use fallible_iterator::FallibleIterator;
+    let (mut before, mut deaf) = (false, false);
     loop {
         let done = (|| -> Result<(), wire_server::store::StoreError> {
             let mut c = db.connect()?;
             c.batch_execute("LISTEN wire")?;
+            if std::mem::take(&mut deaf) {
+                log("listening again");
+            }
+            if std::mem::replace(&mut before, true) {
+                // Whoever is connected here may have missed something. They come back and ask. Now, and not when it was
+                // lost: until there is a database there is nothing to come back for.
+                shared.hub.here.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            }
             let mut all = c.notifications();
             let mut all = all.blocking_iter();
             while let Some(n) = all.next()? {
@@ -181,16 +223,30 @@ fn listen(db: &pg::Database, shared: &Shared) {
             Ok(())
         })();
         if let Err(e) = done {
-            log(&format!("stopped listening: {}", e.0));
+            // Once, and not twice a second for as long as it lasts.
+            if !std::mem::replace(&mut deaf, true) {
+                log(&format!("stopped listening: {}", e.0));
+            }
         }
-        // Whoever is connected here may have missed something. They come back and ask.
-        shared.hub.here.lock().unwrap_or_else(PoisonError::into_inner).clear();
         std::thread::sleep(Duration::from_millis(500));
     }
 }
 
+/// A large answer goes as one message in many frames. The library copies each frame to a buffer of the connection that never
+/// gets smaller: whole, everybody who once asked for a lot would keep that memory for as long as they are here.
+fn in_parts(answer: &Bytes) -> impl Iterator<Item = Message> + '_ {
+    const PART: usize = 64 * 1024;
+    let parts = answer.len().div_ceil(PART).max(1);
+    (0..parts).map(move |i| {
+        let part = answer.slice(i * PART..answer.len().min((i + 1) * PART));
+        let kind = if i == 0 { Data::Binary } else { Data::Continue };
+        Message::Frame(Frame::message(part, OpCode::Data(kind), i + 1 == parts))
+    })
+}
+
 async fn serve(stream: TcpStream, shared: Arc<Shared>) -> Result<(), Fault> {
     stream.set_nodelay(true)?;
+    let (stream, meter) = Counted::new(stream, &shared.people);
     let origins = shared.origins.clone();
     // tungstenite's own type for a refusal: it is not ours to make smaller.
     #[allow(clippy::result_large_err)]
@@ -216,8 +272,8 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>) -> Result<(), Fault> {
 
     let mut challenge = [0; 32];
     OsRng.try_fill_bytes(&mut challenge).map_err(|_| "no randomness")?;
-    let hello = Hello { server: Blob(shared.name.clone().into_bytes()), challenge };
-    out.send(say(FromServer::Hello(hello.clone()))).await?;
+    let hello = Hello { server: Blob(shared.name.clone().into_bytes()), challenge, now: now_ms() };
+    meter.give(out.send(say(FromServer::Hello(hello.clone())))).await?;
     let first = tokio::time::timeout(Duration::from_secs(10), input.next()).await?.ok_or("gone")??;
     let auth = match FromDevice::from_bytes(&first.into_data()) {
         Ok(FromDevice::Auth(a)) if a.is_for(&hello) => {
@@ -227,57 +283,82 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>) -> Result<(), Fault> {
     };
     let Some((device, account)) = auth else {
         shared.count.refused.fetch_add(1, Relaxed);
-        out.send(say(FromServer::Goodbye(Refusal::NotAllowed))).await?;
+        meter.give(out.send(say(FromServer::Goodbye(Refusal::NotAllowed)))).await?;
         return Ok(());
     };
-    out.send(say(FromServer::Ready)).await?;
+    let Some(person) = shared.people.sit(account) else {
+        shared.count.too_many.fetch_add(1, Relaxed);
+        meter.give(out.send(say(FromServer::Goodbye(Refusal::TooMany)))).await?;
+        return Ok(());
+    };
+    meter.is(&person.0);
+    meter.give(out.send(say(FromServer::Ready))).await?;
 
     let (mailbox, mut pushes) = mpsc::channel(256);
     let seat = shared.hub.join(device, mailbox);
     let (mut tokens, mut last) = (BURST, Instant::now());
     let (mut heard, mut ping) = (Instant::now(), tokio::time::interval(PING_EVERY));
+    let end = tokio::time::sleep(LIFE + Duration::from_secs(u64::from(challenge[0]) * 28));
+    tokio::pin!(end);
     let done: Result<(), Fault> = async {
         loop {
             tokio::select! {
                 m = input.next() => {
                     let Some(m) = m else { return Ok(()) };
                     heard = Instant::now();
+                    tokens = (tokens + last.elapsed().as_secs_f64() * PER_SECOND).min(BURST) - 1.0;
+                    last = Instant::now();
+                    if tokens < -BURST {
+                        return Err("it does not listen".into());
+                    }
                     let bytes = match m? {
                         Message::Binary(b) => b,
                         Message::Close(_) => return Ok(()),
-                        Message::Ping(_) | Message::Pong(_) => continue,
+                        Message::Ping(_) | Message::Pong(_) => { meter.whole(); continue }
                         _ => return Err("not our language".into()),
                     };
+                    let size = bytes.len();
                     let FromDevice::Ask(ask) = FromDevice::from_bytes(&bytes)? else { return Err("out of turn".into()) };
-                    tokens = (tokens + last.elapsed().as_secs_f64() * PER_SECOND).min(BURST) - 1.0;
-                    last = Instant::now();
+                    drop(bytes);
                     shared.count.requests.fetch_add(1, Relaxed);
                     let (done, answer) = oneshot::channel();
-                    let job = Job { device, account, request: ask.request, done };
-                    let response = if tokens < 0.0 {
+                    let may = tokens >= 0.0 && person.0.may(&ask.request, size);
+                    let mut room = if may { shared.people.room(&person.0, &ask.request).await } else { None };
+                    let job = Job { device, account, request: ask.request, who: person.0.clone(), done };
+                    let response = if !may {
+                        shared.count.too_many.fetch_add(1, Relaxed);
                         Response::Refused(Refusal::TooMany)
-                    } else if shared.jobs.try_send(job).is_err() {
+                    } else if room.is_none() || shared.jobs.try_send(job).is_err() {
                         shared.count.busy.fetch_add(1, Relaxed);
                         Response::Refused(Refusal::Busy)
                     } else {
                         answer.await.unwrap_or(Response::Refused(Refusal::Busy))
                     };
-                    out.send(say(FromServer::Answer(Answer { n: ask.n, response }))).await?;
+                    meter.whole();
+                    let answer = Bytes::from(FromServer::Answer(Answer { n: ask.n, response }).to_bytes());
+                    if let Some(room) = &mut room {
+                        room.fit(answer.len());
+                    }
+                    for part in in_parts(&answer) {
+                        meter.give(out.send(part)).await?;
+                    }
+                    drop(room);
                 }
                 p = pushes.recv() => {
                     let Some(p) = p else { return Ok(()) };
-                    out.send(say(FromServer::Push(p))).await?;
+                    meter.give(out.send(say(FromServer::Push(p)))).await?;
                 }
                 _ = ping.tick() => {
                     if heard.elapsed() > SILENCE { return Ok(()) }
-                    out.send(Message::Ping(Vec::new().into())).await?;
+                    meter.give(out.send(Message::Ping(Vec::new().into()))).await?;
                 }
+                () = &mut end => return Ok(()),
             }
         }
     }
     .await;
     shared.hub.leave(device, seat);
-    let _ = out.close().await;
+    let _ = meter.give(out.close()).await;
     done
 }
 
@@ -288,12 +369,13 @@ async fn inside(listener: TcpListener, shared: Arc<Shared>) {
         let c = &shared.count;
         let v = |a: &AtomicU64| a.load(Relaxed);
         let body = format!(
-            "wire_connections_total {}\nwire_connected_devices {}\nwire_refused_total {}\nwire_requests_total {}\nwire_busy_total {}\nwire_database_errors_total {}\nwire_pushes_total {}\n",
+            "wire_connections_total {}\nwire_connected_devices {}\nwire_refused_total {}\nwire_requests_total {}\nwire_busy_total {}\nwire_too_many_total {}\nwire_database_errors_total {}\nwire_pushes_total {}\n",
             v(&c.connections),
             shared.hub.here.lock().unwrap_or_else(PoisonError::into_inner).len(),
             v(&c.refused),
             v(&c.requests),
             v(&c.busy),
+            v(&c.too_many),
             v(&c.database_errors),
             v(&c.pushes),
         );
@@ -319,7 +401,15 @@ async fn main() -> Result<(), Fault> {
 
     let (jobs, queue) = std_mpsc::sync_channel(QUEUE);
     let queue = Arc::new(Mutex::new(queue));
-    let shared = Arc::new(Shared { gate, name, origins, jobs, hub: Hub::default(), count: Counters::default() });
+    let shared = Arc::new(Shared {
+        gate,
+        name,
+        origins,
+        jobs,
+        hub: Hub::default(),
+        people: People::default(),
+        count: Counters::default(),
+    });
     // A database that is being made, that is waking up or that has just moved is not there yet. It is waited for, and said.
     loop {
         let days = db.clone();
@@ -336,8 +426,10 @@ async fn main() -> Result<(), Fault> {
         let (db, shared) = (db.clone(), shared.clone());
         std::thread::spawn(move || listen(&db, &shared));
     }
+    let everybody = shared.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(3_600));
+        everybody.people.forget_the_old();
         if let Err(e) = db.connect().and_then(|mut c| pg::keep_days(&mut c, now_ms(), keep)) {
             log(&format!("the days were not made: {}", e.0));
         }
@@ -362,6 +454,36 @@ async fn main() -> Result<(), Fault> {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 return Ok(());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// With sixty in each one, a group of more than fifty devices could not write: the database refused it all.
+    #[test]
+    fn the_notices_of_a_large_group_fit() {
+        for many in [0, 1, 50, 51, 52, 60, 250, 2_500] {
+            let of = |i: usize| {
+                let mut d = [0; 32];
+                d[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                (DeviceId(d), Push::Group(GroupHead { group: GroupId([7; 32]), last_seq: u64::MAX }))
+            };
+            let all: Vec<_> = (0..many).map(of).collect();
+            let some = in_notices(&all);
+            assert!(some.iter().all(|b| hex(b).len() < 8_000));
+            let mut there = 0;
+            for b in &some {
+                let mut r = Reader::new(b);
+                while let (Ok(d), Ok(p)) = (DeviceId::read(&mut r), Blob::<100>::read(&mut r)) {
+                    assert_eq!(Some(&(d, Push::from_bytes(&p.0).unwrap())), all.get(there));
+                    there += 1;
+                }
+            }
+            assert_eq!(there, many);
         }
     }
 }
