@@ -136,9 +136,11 @@ Welcomes are numbered with the hour, so a number that a device confirmed is neve
 
 ## 7. The connection
 
-A WebSocket. The server says its name and 32 random bytes. The device answers with two things: the token that the web app signs for a signed-in person (ES256, ten minutes, audience `wire`, claim `acc` with the account), and its own signature over the greeting. With one of the two there is no way in. The public keys of the tokens are written in the server's configuration: it downloads nothing, and if the web app is down messages go on.
+A WebSocket. The server says its name, 32 random bytes and the hour. A device whose clock is more than a minute away goes by the server's in everything that has a date: otherwise, a phone with the wrong year would leave keys that nobody could use. The device answers with two things: the token that the web app signs for a signed-in person (ES256, ten minutes, audience `wire`, claim `acc` with the account), and its own signature over the greeting. With one of the two there is no way in. The public keys of the tokens are written in the server's configuration: it downloads nothing, and if the web app is down messages go on.
 
 Requests are numbered and answered in order. Between them the server can say, unasked, that a group moved, that there is a welcome, or that an account changed. It never says more than where to look.
+
+**What one may take.** So that nobody leaves the others without service: before saying who it is, a connection can send 24 KB. After that, each person has, on each machine, forty connections; two large messages arriving and two large answers waiting at a time; 600 requests at once and then 60 a second; 256 MB a day of what stays in the database; twelve keys an hour of the same person, of the twenty that a device leaves; and 15 seconds of work of the machine at once, and then a tenth of a second for each second, because the change of a large group costs a hundred times what a message does. Whoever goes over it hears `TooMany`, and a server that cannot cope says `Busy`. The device waits a quarter of a second, then twice as long, up to thirty seconds, half of it by chance. Whoever takes nothing of what is given in thirty seconds is let go. A connection lasts twelve hours, and up to two more by chance; then the device brings a new token. `wire-attack` (in `wire-sim`) tries to go over all of it.
 
 To whoever is not in it, a private chat **does not exist**: its name can be worked out from two addresses, and any other answer would tell who talks to whom.
 

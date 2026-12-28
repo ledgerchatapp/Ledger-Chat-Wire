@@ -6,9 +6,9 @@ XMTP cierra su red el **1 de febrero de 2027**. El servidor de XMTP en fly.io se
 
 ## Antes, en este orden
 
-1. **Desplegar el servidor.** En la carpeta del repositorio: `node scripts/wire/deploy.mjs`. Dice qué va a crear y cuánto cuesta, y no hace nada hasta que escribes SI. Unos 13 $ al mes para probar. Antes del paso 5 hay que subir la base de datos al plan Basic, y serán unos 50 $.
-2. **La llave en Railway.** `WIRE_JWT_PRIVATE_JWK`, con el contenido de `private.jwk.json`. Después borra ese fichero. Con esto solo, la app sigue en XMTP.
-3. **Un entorno de prueba.** Otra versión de la app con `NEXT_PUBLIC_WIRE=on` y `NEXT_PUBLIC_WIRE_URL=wss://…`. Ese dominio tiene que estar en `WIRE_ORIGINS` de `infra/wire/fly.toml`.
+1. **Desplegar el servidor.** En la carpeta del repositorio: `node scripts/wire/deploy.mjs`. Dice qué va a crear y cuánto cuesta, y no hace nada hasta que escribes SI. Unos 13 $ al mes para probar. Antes del paso 5 hay que subir la base de datos al plan Basic, y serán unos 50 $. **Hecho el 28 de diciembre de 2026.** La misma orden pone cada versión nueva.
+2. **La llave en Railway.** `WIRE_JWT_PRIVATE_JWK`, con el contenido de `private.jwk.json`. Después borra ese fichero. Con esto solo, la app sigue en XMTP. **Hecho el 28 de diciembre de 2026.**
+3. **Una copia de prueba.** Otra app con el interruptor encendido, conectada a nuestro servidor: `docs/wire/COPIA_DE_PRUEBA.md`.
 4. **Probarlo con móviles de verdad**, un iPhone y un Android, con una cuenta que tenga historial: entrar, ver los mensajes de antes, escribir a otra persona, cerrar la app a la fuerza y volver.
 
 ## ¿Seguimos? El 15 de enero
