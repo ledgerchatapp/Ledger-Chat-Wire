@@ -734,7 +734,7 @@ impl Tools {
         if !still || now.saturating_sub(since) > SEEK_FOR_MS {
             return db::found(db, id);
         }
-        let next = now + SEEK_MS[(tries + 1).min(SEEK_MS.len() - 1)];
+        let next = now + SEEK_MS.get(tries + 1).or(SEEK_MS.last()).copied().unwrap_or(SEEK_FOR_MS);
         db.execute("UPDATE seek SET at = ?1, tries = tries + 1 WHERE grp = ?2", params![next, id.0])?;
         db::put_group(db, id, State::Wanted, 0)
     }
