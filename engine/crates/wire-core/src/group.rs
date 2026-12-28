@@ -10,6 +10,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use openmls::prelude::{tls_codec::DeserializeBytes, tls_codec::Serialize, *};
 use openmls_rust_crypto::RustCrypto;
 use openmls_traits::signatures::{Signer, SignerError};
+use openmls_traits::storage::StorageProvider as _;
 use openmls_traits::{types::SignatureScheme, OpenMlsProvider};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +23,9 @@ use wire_types::{wire_enum, wire_struct, Commit, GroupId, KeyPackages, Welcome, 
 /// Epochs whose keys are kept for what was sealed just before a renewal. The server uses the same number.
 const PAST_EPOCHS: usize = 5;
 const KEY_PACKAGE_DAYS: u64 = 84;
+/// With the second in which they were made behind, the names of the keys that were left for others.
+const KEYS_MADE: &str = "keys/";
+type KeyNames = List<Blob<64>, 64>;
 
 wire_enum! {
     /// A change that this device wants. It stays until a commit with it is in the group, whatever happens to the first try.
@@ -176,16 +180,38 @@ impl Tools {
 
     pub fn key_packages(&mut self, db: &Connection, now: u64, how_many: usize, last_resort: bool) -> Res<KeyPackages> {
         let p = Provider::new(&self.crypto, db);
-        let make = |last: bool| -> Res<Blob<MAX_KEY_PACKAGE>> {
+        self.forget_old_keys(db, now)?;
+        let mut names = Vec::new();
+        let mut make = |last: bool| -> Res<Blob<MAX_KEY_PACKAGE>> {
             let life = Lifetime::init((now / 1000).saturating_sub(3_600), now / 1000 + KEY_PACKAGE_DAYS * 86_400);
             let mut b = KeyPackage::builder().key_package_lifetime(life).leaf_node_capabilities(capabilities());
             if last {
                 b = b.mark_as_last_resort();
             }
-            Ok(Blob(bytes(b.build(SUITE, &p, &self.me, self.me.credential()).map_err(mls)?.key_package())?))
+            let made = b.build(SUITE, &p, &self.me, self.me.credential()).map_err(mls)?;
+            names.push(Blob(bytes(&made.key_package().hash_ref(p.crypto()).map_err(mls)?)?));
+            Ok(Blob(bytes(made.key_package())?))
         };
         let one_use = (0..how_many).map(|_| make(false)).collect::<Res<Vec<_>>>()?;
-        Ok(KeyPackages { one_use: List(one_use), last_resort: last_resort.then(|| make(true)).transpose()? })
+        let last_resort = last_resort.then(|| make(true)).transpose()?;
+        db::set_meta(db, &format!("{KEYS_MADE}{:012}", now / 1000), &List::<Blob<64>, 64>(names).to_bytes())?;
+        Ok(KeyPackages { one_use: List(one_use), last_resort })
+    }
+    /// The private halves of what nobody can use any more: they are past their date, and some weeks more for whoever took one
+    /// on its last day and has not been able to say so.
+    fn forget_old_keys(&self, db: &Connection, now: u64) -> Res<()> {
+        let p = Provider::new(&self.crypto, db);
+        let limit = format!("{KEYS_MADE}{:012}", (now / 1000).saturating_sub(2 * KEY_PACKAGE_DAYS * 86_400));
+        let mut q = db.prepare_cached("SELECT k, v FROM meta WHERE k >= ?1 AND k < ?2")?;
+        let old = q.query_map(params![KEYS_MADE, limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for (k, names) in old.collect::<Result<Vec<(String, Vec<u8>)>, _>>()? {
+            for n in KeyNames::from_bytes(&names).map(|n| n.0).unwrap_or_default() {
+                let name = KeyPackageRef::tls_deserialize_exact_bytes(&n.0).map_err(mls)?;
+                p.storage().delete_key_package(&name).map_err(Error::Db)?;
+            }
+            db::drop_meta(db, &k)?;
+        }
+        Ok(())
     }
 
     /// Makes a group with only this device in it. The server does not know yet.

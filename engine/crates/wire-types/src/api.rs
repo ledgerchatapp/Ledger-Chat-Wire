@@ -26,7 +26,8 @@ wire_struct! {
     pub struct Register { pub chain: Chain }
     pub struct KeyPackages {
         pub one_use: List<Blob<MAX_KEY_PACKAGE>, MAX_KEY_PACKAGES>,
-        /// Handed out when the others run out, as many times as it takes.
+        /// Handed out when the others run out, as many times as it takes. When there is one here, the device begins again:
+        /// those of before, which are about to be past their date, are not given to anybody any more.
         pub last_resort: Option<Blob<MAX_KEY_PACKAGE>>,
     }
     /// Its own name, that of entry 0, is the beginning of the SHA-256 of its `group_info`.

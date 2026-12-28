@@ -209,6 +209,11 @@ impl Tx for PgTx<'_> {
         self.0.execute(q, &[&&device.0[..], &bytes, &last_resort])?;
         Ok(())
     }
+    fn keep_key_packages(&mut self, device: DeviceId, these: &[&[u8]]) -> Stored<()> {
+        let q = "UPDATE key_package SET bytes = NULL WHERE device = $1 AND bytes IS NOT NULL AND NOT last_resort AND bytes <> ALL($2)";
+        self.0.execute(q, &[&&device.0[..], &these])?;
+        Ok(())
+    }
     fn key_package_count(&mut self, device: DeviceId) -> Stored<u32> {
         let q = "SELECT count(*) FROM key_package WHERE device = $1 AND bytes IS NOT NULL AND NOT last_resort";
         u32::try_from(self.0.query_one(q, &[&&device.0[..]])?.try_get::<_, i64>(0)?).map_err(odd)

@@ -12,6 +12,8 @@ use wire_types::*;
 
 const KEY_PACKAGES_KEPT: u32 = 10;
 const KEY_PACKAGES_MADE: usize = 20;
+/// They are good for 84 days.
+const RENEW_KEYS_MS: u64 = 28 * 86_400_000;
 /// A contact who is not here yet is looked for again after this long. They can also come in by themselves.
 const LOOK_AGAIN_MS: u64 = 60_000;
 const RENEW_MS: u64 = 7 * 86_400_000;
@@ -133,6 +135,8 @@ impl Want {
 struct Ask {
     register: bool,
     key_packages: bool,
+    /// On this connection, the server has said how many it has.
+    counted: bool,
     welcomes: Want,
     groups: Want,
     chains: BTreeMap<AccountId, Want>,
@@ -670,7 +674,11 @@ impl Engine {
             return Ok(Some(Request::Register(Register { chain: List(self.chain.clone()) })));
         }
         if self.ask.key_packages {
-            let made = db::get_meta(clean(&self.db)?, "key_packages")?.and_then(|k| KeyPackages::from_bytes(&k).ok());
+            // On a new connection, first how many there are. The ones that were on their way when the last one was cut may have
+            // arrived; and if the server was put back from a copy since then, one of them may have been given to somebody, and
+            // sent again it would be given twice: whoever is let in with it the second time cannot open the welcome.
+            let made = if self.ask.counted { db::get_meta(clean(&self.db)?, "key_packages")? } else { None };
+            let made = made.and_then(|k| KeyPackages::from_bytes(&k).ok());
             return Ok(Some(Request::AddKeyPackages(
                 made.unwrap_or(KeyPackages { one_use: List::default(), last_resort: None }),
             )));
@@ -921,19 +929,27 @@ impl Engine {
     }
 
     fn key_packages_kept(&mut self, n: u32, now_ms: u64) -> Res<()> {
-        let first = db::get_meta(clean(&self.db)?, "last_resort")?.is_none();
-        let few = n < KEY_PACKAGES_KEPT;
+        let made = db::get_meta(clean(&self.db)?, "last_resort")?.and_then(|at| u64::from_bytes(&at).ok());
+        // They have a date, after which nobody can let this device in with them: there are new ones long before. And with none
+        // left, the one of reserve may have been used, or lost with the server: another takes its place.
+        let old = made.is_none_or(|at| now_ms.abs_diff(at) > RENEW_KEYS_MS);
+        let first = made.is_none() || !self.ask.counted && (n == 0 || old);
+        self.ask.counted = true;
+        // With a new one of reserve, the server throws the others away.
+        let few = first || n < KEY_PACKAGES_KEPT;
         self.step(|db, t| {
             db::drop_meta(db, "key_packages")?;
-            if few || first {
+            if few {
                 // Kept until the server says that it has them: they are not made twice.
-                let made = t.key_packages(db, now_ms, if few { KEY_PACKAGES_MADE } else { 0 }, first)?;
+                let made = t.key_packages(db, now_ms, KEY_PACKAGES_MADE, first)?;
                 db::set_meta(db, "key_packages", &made.to_bytes())?;
-                db::set_meta(db, "last_resort", &[1])?;
+                if first {
+                    db::set_meta(db, "last_resort", &now_ms.to_bytes())?;
+                }
             }
             Ok(())
         })?;
-        self.ask.key_packages = few || first;
+        self.ask.key_packages = few;
         Ok(())
     }
 

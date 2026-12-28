@@ -214,6 +214,32 @@ fn a_clock_that_is_wrong_by_a_year_does_not_leave_anybody_without_messages() {
     }
 }
 
+/// The keys that a device leaves for whoever lets it in are good for some weeks. Somebody whom nobody has added to anything in
+/// all that time can still be added.
+#[test]
+fn after_months_of_quiet_somebody_can_still_be_added() {
+    const DAY: u64 = 86_400_000;
+    // Every day in the app, or away the whole time.
+    for daily in [true, false] {
+        let (mut s, mut a, mut b) = (Server::default(), phone(1, 1), phone(2, 2));
+        run(&mut s, &mut [&mut a, &mut b], NOW);
+        if daily {
+            for d in (1..200).step_by(3) {
+                run(&mut s, &mut [&mut b], NOW + d * DAY);
+            }
+        }
+        let later = NOW + 200 * DAY;
+        run(&mut s, &mut [&mut b], later);
+        let people = [account_of(&b)];
+        let g = a.app.call("openGroup", &json!({ "people": people, "name": "Garzas" }), later).unwrap();
+        a.app.call("send", &json!({ "group": g, "text": "hello" }), later).unwrap();
+        for m in 0..4 {
+            run(&mut s, &mut [&mut a, &mut b], later + m * 60_000);
+        }
+        assert_eq!(b.texts(&g), ["hello"], "daily: {daily}");
+    }
+}
+
 #[test]
 fn a_group_with_its_name_and_its_admins() {
     let mut s = Server::default();

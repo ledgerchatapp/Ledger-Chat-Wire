@@ -60,6 +60,10 @@ impl Tx for MemDb {
         }
         Ok(())
     }
+    fn keep_key_packages(&mut self, device: DeviceId, these: &[&[u8]]) -> Stored<()> {
+        self.key_packages.entry(device).or_default().0.retain(|k| these.contains(&k.as_slice()));
+        Ok(())
+    }
     fn key_package_count(&mut self, device: DeviceId) -> Stored<u32> {
         Ok(self.key_packages.get(&device).map_or(0, |k| k.0.len() as u32))
     }

@@ -132,7 +132,9 @@ Then the devices are ahead of the server, and it does not know. They notice, eac
 
 What cannot be saved: what others write, with the keys from before, between the return of the server and that of a device that had lost a change. It is minutes, and the device says so. And if nobody who had read something comes back, it is lost with the server.
 
-Welcomes are numbered with the hour, so a number that a device confirmed is never given again. The one-use key packages of the copy are thrown away before the server starts (`infra/wire/after-restore.sql`): some were already used.
+Welcomes are numbered with the hour, so a number that a device confirmed is never given again. The one-use key packages of the copy are thrown away before the server starts (`infra/wire/after-restore.sql`): some were already used. For the same reason a device that was cut while it left its keys does not send the same ones again: it asks how many there are, and if they are few it makes others.
+
+**The keys that a device leaves** for whoever lets it in: twenty that are good once and one of reserve, for 84 days. Every 28 days, or when the server has none left, the device makes them all again and the server throws away those of before. Their private halves are kept for 168 days, for whoever took one on its last day.
 
 ## 7. The connection
 
