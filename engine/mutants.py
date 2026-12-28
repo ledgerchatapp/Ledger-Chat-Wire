@@ -37,6 +37,12 @@ MUTANTS = [
     ("copy: the server is not told again who is out", f"{CORE}/engine.rs", "self.ask.retell = db::revocations(clean(&self.db)?)?.into_values().collect();", ""),
     ("copy: another group with the same name passes for the one that was lost", f"{SERVER}/lib.rs", "r.opened == opened", "r.opened.len() == opened.len()"),
     ("copy: a welcome gets a number that was already confirmed", f"{SERVER}/mem.rs", "now_ms.max(self.welcome_number + 1)", "self.welcome_number + 1"),
+    ("copy: a device that was not let in does not follow another one of its person", f"{CORE}/engine.rs",
+     "Some(r) if r.state == State::Out && r.cursor == 0 => self.ask.groups.raise(),", ""),
+    ("copy: a chat that is lost while a device comes into it is lost for good", f"{CORE}/engine.rs",
+     "Refusal::WelcomeWaiting | Refusal::WentBack | Refusal::NotFound,", "Refusal::WelcomeWaiting | Refusal::WentBack,"),
+    ("copy: nobody with an invitation looks for the channel again", f"{CORE}/engine.rs", "|| t.look_again(db, *g, now_ms)?", ""),
+    ("the owner of a channel can be taken out of it by mistake", "crates/wire-policy/src/lib.rs", "self.kind != Kind::Channel || !self.is_owner(a)", "self.kind != Kind::Channel || a.0.len() > 1"),
     ("the other devices are not told of a new group", f"{SERVER}/lib.rs", "notices.push((d, Push::Group(GroupHead { group: row.id, last_seq: row.last_seq })));", ""),
 ]
 
