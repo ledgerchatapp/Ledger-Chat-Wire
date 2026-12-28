@@ -773,3 +773,104 @@ fn messages_are_found_by_their_hour() {
     assert_eq!(ask(Some(NOW), Some(NOW + 3_000), false, 9), ["m1", "m2"]);
     assert_eq!(ask(Some(NOW + 99_000), None, false, 9), [""; 0]);
 }
+
+/// All the keys that the server would give of a device, one after another: those of one use and then, always, the one of reserve.
+fn keys_of(s: &mut Server, by: DeviceId, whose: &Engine) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    loop {
+        let Response::KeyPackages(k) = s.ask(by, Request::ClaimKeyPackages(whose.me().account)) else { panic!() };
+        let one = k.0.into_iter().next().unwrap().key_package.0;
+        if all.last() == Some(&one) {
+            return all;
+        }
+        all.push(one);
+    }
+}
+
+/// World 471435. A device leaves its keys, and the answer is lost. Somebody is given one of them. The server is put back from a
+/// copy of before, and the device says again what nobody told it had arrived: a key that is good once would be given twice,
+/// and the second time the welcome cannot be opened.
+#[test]
+fn a_key_that_was_given_is_not_left_again_after_the_copy() {
+    let mut s = Server::default();
+    let (mut a, mut b) = (engine(1), engine(2));
+    s.honest(&mut [&mut a]);
+    // It comes in, and its keys arrive, but it does not hear so.
+    b.connected();
+    let mut copy = s.db.clone();
+    loop {
+        let r = b.next_request(NOW).unwrap().unwrap();
+        let left = matches!(&r, Request::AddKeyPackages(k) if !k.one_use.0.is_empty());
+        let answer = s.ask(b.me().device, r.clone());
+        if left {
+            break;
+        }
+        b.handle(&r, answer, NOW).unwrap();
+        copy = s.db.clone();
+    }
+    let given = keys_of(&mut s, a.me().device, &b);
+    assert_eq!(given.len(), 21);
+    s.put_back(&copy);
+    s.honest(&mut [&mut b]);
+    let now = keys_of(&mut s, a.me().device, &b);
+    assert_eq!(now.len(), 21);
+    assert!(now.iter().all(|k| !given.contains(k)));
+
+    // And if the server was not put back, those that did arrive are the ones that are there: they are not made again.
+    s.honest(&mut [&mut b]);
+    let mut c = engine(3);
+    c.connected();
+    let mut seen = 0;
+    while let Some(r) = c.next_request(NOW).unwrap() {
+        let answer = s.ask(c.me().device, r.clone());
+        if matches!(&r, Request::AddKeyPackages(k) if !k.one_use.0.is_empty()) {
+            seen += 1;
+            if seen == 1 {
+                c.connected(); // cut before the answer
+                continue;
+            }
+        }
+        c.handle(&r, answer, NOW).unwrap();
+    }
+    assert_eq!((seen, keys_of(&mut s, a.me().device, &c).len()), (1, 21));
+}
+
+/// The keys have a date. Each four weeks there are new ones, the server gives none of before, and their private halves go once
+/// nobody can use them.
+#[test]
+fn keys_are_changed_long_before_their_date_and_the_old_ones_are_forgotten() {
+    const DAY: u64 = 86_400_000;
+    let mut s = Server::default();
+    let (mut a, mut b) = (engine(1), engine(2));
+    s.honest(&mut [&mut a, &mut b]);
+    for day in 0..400 {
+        let now = NOW + day * DAY;
+        b.connected();
+        while let Some(r) = b.next_request(now).unwrap() {
+            let answer = s.service.handle(&mut s.db, b.me().device, r.clone(), now).unwrap().0;
+            b.handle(&r, answer, now).unwrap();
+        }
+        let there = keys_of(&mut Server { service: Service::default(), db: s.db.clone() }, a.me().device, &b);
+        assert_eq!(there.len(), 21, "on day {day}");
+        for k in &there {
+            let k = KeyPackageIn::tls_deserialize_exact_bytes(k).unwrap();
+            // Good today, and in fifty days.
+            for at in [now, now + 50 * DAY] {
+                let when = LeafNodeLifetimePolicy::VerifyAt(at / 1000);
+                assert!(
+                    k.clone()
+                        .validate_with_lifetime_policy(
+                            OpenMlsRustCrypto::default().crypto(),
+                            ProtocolVersion::Mls10,
+                            when
+                        )
+                        .is_ok(),
+                    "on day {day}"
+                );
+            }
+        }
+    }
+    // Those of the last 168 days, by batches of 21.
+    let kept: usize = b.disk().query_row("SELECT count(*) FROM openmls_key_packages", [], |r| r.get(0)).unwrap();
+    assert!((21 * 6..=21 * 8).contains(&kept), "{kept}");
+}

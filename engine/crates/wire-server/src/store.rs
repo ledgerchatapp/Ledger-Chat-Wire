@@ -56,6 +56,8 @@ pub trait Tx {
 
     /// The same bytes twice are one, even if somebody was already given them.
     fn add_key_package(&mut self, device: DeviceId, bytes: &[u8], last_resort: bool) -> Stored<()>;
+    /// Of the ones that nobody was given, only these are left.
+    fn keep_key_packages(&mut self, device: DeviceId, these: &[&[u8]]) -> Stored<()>;
     fn key_package_count(&mut self, device: DeviceId) -> Stored<u32>;
     /// One that nobody was given before; or, when there are none left, the last resort.
     fn take_key_package(&mut self, device: DeviceId) -> Stored<Option<Vec<u8>>>;

@@ -39,6 +39,8 @@ Nadie usaba todavía el servidor. Todo está cerrado, con su prueba.
 - **Una sola persona podía hacer lo mismo** mandando a medias (1,7 GB), sin recoger lo que pedía (351 MB), abriendo 400 conexiones o pidiendo sin parar.
 - **Un grupo de más de 51 dispositivos no podía escribir.** El aviso entre las dos máquinas no cabía en lo que admite PostgreSQL, que rechazaba todo. El simulador no lo veía: sus grupos son pequeños.
 - **Un móvil con el año equivocado no podía entrar en grupos.** El servidor dice ahora la hora al saludar.
+- **Un mensaje podía perderse** si se cortaba la conexión de un móvil justo al dejar sus claves, alguien cogía una y después se recuperaba una copia vieja del servidor: la misma clave se daba dos veces. Lo encontró el simulador en el mundo 471435, tras más de diez mil (`a_key_that_was_given_is_not_left_again_after_the_copy`).
+- **A los 84 días, nadie podría haber añadido a un grupo a quien llevara ese tiempo sin que lo añadieran.** Sus claves caducan, y nada las cambiaba. Habría empezado en abril. Ahora se cambian cada 28 días (`keys_are_changed_long_before_their_date_and_the_old_ones_are_forgotten`).
 - **Si el servidor contestaba «ahora no», los móviles repetían al instante**, todos a la vez. Ahora esperan, cada vez más.
 - **Con la base de datos caída, se cortaba a todo el mundo cada medio segundo.** Ahora, una vez, cuando vuelve.
 

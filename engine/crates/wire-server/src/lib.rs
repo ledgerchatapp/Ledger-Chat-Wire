@@ -222,6 +222,10 @@ impl Service {
     }
 
     fn add_key_packages(&self, tx: &mut dyn Tx, me: Member, k: &KeyPackages, now_ms: u64) -> Done<Response> {
+        if k.last_resort.is_some() {
+            let these: Vec<_> = k.one_use.0.iter().map(|b| b.0.as_slice()).collect();
+            tx.keep_key_packages(me.device, &these)?;
+        }
         let offered = k.one_use.0.iter().map(|b| (b, false)).chain(k.last_resort.iter().map(|b| (b, true)));
         for (bytes, last_resort) in offered {
             let parsed = KeyPackageIn::tls_deserialize_exact_bytes(&bytes.0).map_err(malformed)?;
