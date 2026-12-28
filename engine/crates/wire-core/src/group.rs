@@ -715,7 +715,8 @@ impl Tools {
     /// not know of this person, but the invitation is still good: it goes on looking for a month. False if it was not so.
     pub fn look_again(&mut self, db: &Connection, id: GroupId, now: u64) -> Res<bool> {
         let was_in = Self::before(db, id)?.is_some_and(|b| b.policy.kind == Kind::Channel);
-        if !was_in || db::get_meta(db, &ticket_key(id))?.is_none() {
+        let came = was_in && db::get_meta(db, &ticket_key(id))?.is_some();
+        if !came && db::group(db, id)?.is_none_or(|r| r.ticket.is_none()) {
             return Ok(false);
         }
         let new =

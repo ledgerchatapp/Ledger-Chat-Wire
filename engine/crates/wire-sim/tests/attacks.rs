@@ -681,6 +681,59 @@ fn a_device_that_was_not_let_in_follows_another_of_its_person() {
     assert_eq!(state(&b2, g), State::Active);
 }
 
+/// The commit with which it was coming in was on its way when the server went back to before the chat (world 361521). It is not
+/// left out of its own chat: it opens it again.
+#[test]
+fn a_chat_that_is_lost_while_coming_in_is_opened_again() {
+    let mut s = Server::default();
+    let (mut a, mut b) = (engine(1), engine(2));
+    s.honest(&mut [&mut a, &mut b]);
+    let copy = s.db.clone();
+    let g = b.open_dm(a.me().account).unwrap();
+    b.send(g, 1, b"are you there?", NOW).unwrap();
+    s.honest(&mut [&mut b]);
+    a.open_dm(b.me().account).unwrap();
+    while state(&a, g) != State::Joining {
+        let r = a.next_request(NOW).unwrap().expect("something to ask");
+        let answer = s.ask(a.me().device, r.clone());
+        a.handle(&r, answer, NOW).unwrap();
+    }
+    s.put_back(&copy);
+    s.honest(&mut [&mut a]);
+    assert_eq!(state(&a, g), State::Active);
+    assert_eq!(troubles(&a), Vec::<String>::new());
+    b.connected();
+    s.honest(&mut [&mut b, &mut a]);
+    assert_eq!(texts(&a, g), ["are you there?"]);
+}
+
+/// Somebody with a good invitation finds that the server has lost the channel (world 501882). They wait for whoever runs it, who
+/// opens it again, and they do not need another invitation.
+#[test]
+fn an_invitation_waits_for_a_channel_that_the_server_lost() {
+    let mut s = Server::default();
+    let (mut a, mut b) = (engine(1), engine(2));
+    s.honest(&mut [&mut a, &mut b]);
+    let copy = s.db.clone();
+    let g = a.open_channel().unwrap();
+    s.honest(&mut [&mut a]);
+    let link = SigningKey::from_bytes(&[7; 32]);
+    let i = a.invite(g, Audience::Link(link.verifying_key().to_bytes()), NOW / 1000 + 86_400).unwrap();
+    s.put_back(&copy);
+    b.accept(&Ticket::for_link(i, &link, b.me().device)).unwrap();
+    s.honest(&mut [&mut b]);
+    assert!(b.next_request(NOW).unwrap().is_none(), "it does not ask without a pause");
+    let later = b.wake_at().unwrap().expect("it asks again by itself");
+    a.connected();
+    s.honest(&mut [&mut a]);
+    for _ in 0..20 {
+        let Some(r) = b.next_request(later).unwrap() else { break };
+        let answer = s.ask(b.me().device, r.clone());
+        b.handle(&r, answer, later).unwrap();
+    }
+    assert_eq!(state(&b, g), State::Active);
+}
+
 /// The owner of a channel puts somebody out on one device. Another device of theirs, that is not in yet and does not know whose
 /// the channel is, says that they leave. They stay, and whoever was put out goes.
 #[test]

@@ -1166,7 +1166,7 @@ impl Engine {
             match r {
                 Response::Refused(Refusal::WelcomeWaiting) => self.ask.welcomes.raise(),
                 Response::Accepted(_) => self.ask.behind(g), // something may have been said since
-                Response::Refused(Refusal::EpochMoved | Refusal::WentBack) => {}
+                Response::Refused(Refusal::EpochMoved | Refusal::WentBack | Refusal::NotFound) => {}
                 _ if self.ask.told.remove(&g) => self.ask.groups.raise(),
                 _ => {}
             }
@@ -1188,7 +1188,11 @@ impl Engine {
                         }
                         t.settle(db, g, true)
                     }
-                    Response::Refused(Refusal::EpochMoved | Refusal::WelcomeWaiting | Refusal::WentBack) => {
+                    // Not found: the server had it a moment ago, and went back to before it. It is asked for again, and whoever
+                    // may opens it.
+                    Response::Refused(
+                        Refusal::EpochMoved | Refusal::WelcomeWaiting | Refusal::WentBack | Refusal::NotFound,
+                    ) => {
                         t.forget(db, g)?;
                         db::put_group(db, g, State::Wanted, 0)
                     }
