@@ -23,6 +23,9 @@ use wire_types::{wire_enum, wire_struct, Commit, GroupId, KeyPackages, Welcome, 
 /// Epochs whose keys are kept for what was sealed just before a renewal. The server uses the same number.
 const PAST_EPOCHS: usize = 5;
 const KEY_PACKAGE_DAYS: u64 = 84;
+/// A group that the server lost is looked for after a minute, five, half an hour, and then four times a day for a month.
+const SEEK_MS: [u64; 4] = [60_000, 300_000, 1_800_000, 21_600_000];
+const SEEK_FOR_MS: u64 = 30 * 86_400_000;
 /// With the second in which they were made behind, the names of the keys that were left for others.
 const KEYS_MADE: &str = "keys/";
 type KeyNames = List<Blob<64>, 64>;
@@ -336,7 +339,9 @@ impl Tools {
         match what {
             Intent::Renew => {}
             Intent::Add(account) => {
-                for o in offered.iter().filter(|o| !seats.iter().any(|s| s.1.device == o.device)) {
+                let new = offered.iter().filter(|o| !seats.iter().any(|s| s.1.device == o.device));
+                let any = new.clone().next().is_some();
+                for o in new {
                     let k = KeyPackageIn::tls_deserialize_exact_bytes(&o.key_package.0).map_err(mls)?;
                     let time = LeafNodeLifetimePolicy::VerifyAt(now / 1000);
                     let Ok(k) = k.validate_with_lifetime_policy(p.crypto(), ProtocolVersion::Mls10, time) else {
@@ -350,7 +355,9 @@ impl Tools {
                     }
                 }
                 if adds.is_empty() {
-                    return Ok(None);
+                    // There is a device to let in and its keys are no good now, for instance because they are past their date. It
+                    // leaves others when it connects.
+                    return if any { Err(Error::No("no good key for a device")) } else { Ok(None) };
                 }
             }
             Intent::PutOut(account) => {
@@ -373,8 +380,9 @@ impl Tools {
             }
             Intent::LetGo(l) => {
                 let Some(who) = seats.iter().find(|s| s.1.device == l.device) else { return Ok(None) };
-                if who.1.account == self.me.member.account {
-                    return Ok(None); // a member cannot take itself out
+                // A member cannot take itself out, and the owner of a channel stays in it.
+                if who.1.account == self.me.member.account || !policy.may_leave(&who.1.account) {
+                    return Ok(None);
                 }
                 out = of(&who.1.account);
                 evidence.leaves.0.push(l.clone());
@@ -703,6 +711,34 @@ impl Tools {
         db.execute("UPDATE intent SET retry_at = 0 WHERE what = ?1", [Intent::Add(a).to_bytes()])?;
         Ok(())
     }
+    /// It was in a channel that the server no longer has, and came in with an invitation. When its owner opens it again they may
+    /// not know of this person, but the invitation is still good: it goes on looking for a month. False if it was not so.
+    pub fn look_again(&mut self, db: &Connection, id: GroupId, now: u64) -> Res<bool> {
+        let was_in = Self::before(db, id)?.is_some_and(|b| b.policy.kind == Kind::Channel);
+        if !was_in || db::get_meta(db, &ticket_key(id))?.is_none() {
+            return Ok(false);
+        }
+        let new =
+            db.execute("INSERT OR IGNORE INTO seek VALUES(?1, ?2, ?3, 0)", params![id.0, now, now + SEEK_MS[0]])?;
+        if new == 1 {
+            db::trouble(db, id, 0, "a group that is not there")?;
+        }
+        db::put_group(db, id, State::Out, 0)?;
+        Ok(true)
+    }
+    /// One of those that it is time to look for.
+    pub fn seek(&mut self, db: &Connection, id: GroupId, now: u64) -> Res<()> {
+        let q = "SELECT since, tries FROM seek WHERE grp = ?1";
+        let (since, tries): (u64, usize) = db.query_row(q, [&id.0], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let still = db::group(db, id)?.is_some_and(|r| r.state == State::Out && r.cursor == 0);
+        if !still || now.saturating_sub(since) > SEEK_FOR_MS {
+            return db::found(db, id);
+        }
+        let next = now + SEEK_MS[(tries + 1).min(SEEK_MS.len() - 1)];
+        db.execute("UPDATE seek SET at = ?1, tries = tries + 1 WHERE grp = ?2", params![next, id.0])?;
+        db::put_group(db, id, State::Wanted, 0)
+    }
+
     /// Opens again a group that the server no longer has at all. Only its owner can, because the name says whose it is.
     /// False if this person is not.
     pub fn open_again(&mut self, db: &Connection, id: GroupId) -> Res<bool> {
@@ -772,7 +808,8 @@ impl Tools {
         let mut q = db.prepare_cached("SELECT leave FROM farewell WHERE grp = ?1")?;
         let left: Vec<Vec<u8>> = q.query_map([&id.0], |r| r.get(0))?.collect::<Result<_, _>>()?;
         for l in left.iter().filter_map(|l| Leave::from_bytes(l).ok()) {
-            if all.iter().any(|m| m.device == l.device && !b.people.0.contains(&m.account)) {
+            if all.iter().any(|m| m.device == l.device && !b.people.0.contains(&m.account) && now.may_leave(&m.account))
+            {
                 want(db, id, &Intent::LetGo(l), 0)?;
             }
         }
@@ -847,7 +884,9 @@ impl Tools {
         }
         self.count(db, id, e.seq, who.device, c.counter)?;
         if c.kind == KIND_LEAVE {
-            if let Some(l) = Leave::from_bytes(&c.body.0).ok().filter(|l| l.device == who.device && l.is_good(id)) {
+            // A device of the owner that was not in yet did not know that the channel is theirs, and said that they go.
+            let good = |l: &Leave| l.device == who.device && l.is_good(id) && policy.may_leave(&who.account);
+            if let Some(l) = Leave::from_bytes(&c.body.0).ok().filter(good) {
                 want(db, id, &Intent::LetGo(l), now)?;
             }
             return Ok(());

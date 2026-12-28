@@ -72,8 +72,11 @@ struct Truth {
     /// The devices where it was said, for each of them.
     banned_on: BTreeMap<(GroupId, AccountId), BTreeSet<DeviceId>>,
     left: BTreeMap<GroupId, BTreeSet<AccountId>>,
-    /// Who was in each group when the server was put back from a copy, and the devices of its owner that knew.
-    had: BTreeMap<GroupId, (BTreeSet<AccountId>, BTreeSet<DeviceId>)>,
+    owner: BTreeMap<GroupId, AccountId>,
+    /// Who was in each group when the server was put back from a copy, and the devices of its owner that had seen them in it.
+    had: BTreeMap<(GroupId, AccountId), BTreeSet<DeviceId>>,
+    /// The devices that had come into it with an invitation, and the generation of its rules that it was for.
+    came: BTreeMap<(GroupId, DeviceId), u32>,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -293,18 +296,26 @@ impl World {
         let Some(copy) = &self.copy else { return };
         for g in self.groups.clone() {
             let seats = self.db.look(|t| t.seats(g));
-            let seats: Vec<_> = seats.into_iter().filter(|s| s.until.is_none()).collect();
-            let people: BTreeSet<_> = seats.iter().map(|s| s.account).collect();
-            let knew = self.devices.iter().filter(|d| {
-                let me = self.people[d.person].id;
-                d.engine.as_ref().is_some_and(|e| {
-                    e.chats().unwrap().iter().any(|c| {
-                        let owner = c.policy.as_ref().is_some_and(|p| p.is_owner(&me));
-                        c.group == g && c.state == State::Active && owner
-                    })
-                })
-            });
-            self.truth.had.insert(g, (people, knew.map(|d| d.id).collect()));
+            let inside: Vec<_> = seats.into_iter().filter(|s| s.until.is_none()).collect();
+            let mut seen: BTreeMap<AccountId, BTreeSet<DeviceId>> = BTreeMap::new();
+            for d in &mut self.devices {
+                let (me, id) = (self.people[d.person].id, d.id);
+                let Some(e) = d.engine.as_mut() else { continue };
+                let chat = e.chats().unwrap().into_iter().find(|c| c.group == g && c.state == State::Active);
+                let Some(chat) = chat else { continue };
+                if chat.policy.as_ref().is_some_and(|p| p.is_owner(&me)) {
+                    for m in e.members(g).unwrap() {
+                        seen.entry(m.account).or_default().insert(id);
+                    }
+                }
+                if let Some(t) = e.came_with(g).unwrap().filter(|_| inside.iter().any(|s| s.device == id)) {
+                    self.truth.came.insert((g, id), t.invitation.generation);
+                }
+            }
+            for s in &inside {
+                let knew = seen.get(&s.account).cloned().unwrap_or_default();
+                self.truth.had.insert((g, s.account), knew);
+            }
         }
         self.db.put_back(copy);
         self.groups = self.groups.iter().copied().filter(|g| self.db.look(|t| t.lock_head(*g)).is_some()).collect();
@@ -480,6 +491,7 @@ impl World {
                 if self.channels.len() < 3 {
                     if let Some(g) = self.with(d, 20, Engine::open_channel) {
                         self.channels.push(g);
+                        self.truth.owner.insert(g, me);
                         self.truth.invited.entry(g).or_default().insert(me);
                     }
                 }
@@ -499,7 +511,10 @@ impl World {
             }
             90 => {
                 let Some(g) = self.rng.pick(&self.channels.clone()) else { return };
-                if self.groups_of(d).contains(&g) && !self.owns(d, g) && self.with(d, 0, |e| e.leave(g, now)).is_some()
+                // The owner stays, also if they ask for it on a device that does not know yet that the channel is theirs.
+                if self.groups_of(d).contains(&g)
+                    && self.with(d, 0, |e| e.leave(g, now)).is_some()
+                    && self.truth.owner.get(&g) != Some(&me)
                 {
                     self.truth.left.entry(g).or_default().insert(me);
                 }
@@ -820,17 +835,29 @@ impl World {
                 return Err("a good message was refused".into());
             }
         }
-        // Whoever was in a group when the server went back is in it again, if anybody who may let them in remembers.
-        for (g, (people, knew)) in self.truth.had.clone() {
-            let there: BTreeSet<_> =
-                self.db.look(|t| t.seats(g)).iter().filter(|s| s.until.is_none()).map(|s| s.account).collect();
-            let remembered = self.devices.iter().any(|d| !d.revoked && knew.contains(&d.id));
-            for a in people.iter().filter(|a| remembered && !there.contains(a)) {
-                let gone = |all: &BTreeMap<GroupId, BTreeSet<AccountId>>| all.get(&g).is_some_and(|l| l.contains(a));
-                let anybody = self.devices.iter().any(|d| !d.revoked && self.people[d.person].id == *a);
-                if anybody && !gone(&self.truth.left) && !gone(&self.truth.banned) {
-                    return Err(format!("R1: {a:?} was in {g:?} and the server went back; it is not in it any more"));
-                }
+        // Whoever was in a group when the server went back is in it again, if a device of its owner had seen them there...
+        for ((g, a), knew) in self.truth.had.clone() {
+            let seats = self.db.look(|t| t.seats(g));
+            let gone = |all: &BTreeMap<GroupId, BTreeSet<AccountId>>| all.get(&g).is_some_and(|l| l.contains(&a));
+            let anybody = self.devices.iter().any(|d| !d.revoked && self.people[d.person].id == a);
+            let there = seats.iter().any(|s| s.until.is_none() && s.account == a);
+            if there || !anybody || gone(&self.truth.left) || gone(&self.truth.banned) {
+                continue;
+            }
+            if self.devices.iter().any(|d| !d.revoked && knew.contains(&d.id)) {
+                return Err(format!("R1: {a:?} was in {g:?} and the server went back; it is not in it any more"));
+            }
+            // ...or if a device of theirs had come in with an invitation that is still good, and there is a group.
+            let rules = self.devices.iter().filter(|d| !d.revoked).find_map(|d| {
+                let chats = d.engine.as_ref().unwrap().chats().unwrap();
+                chats.into_iter().find(|c| c.group == g && c.state == State::Active).and_then(|c| c.policy)
+            });
+            let good =
+                |d: &Device| rules.as_ref().is_some_and(|r| self.truth.came.get(&(g, d.id)) == Some(&r.generation));
+            if self.devices.iter().any(|d| !d.revoked && self.people[d.person].id == a && good(d)) {
+                return Err(format!(
+                    "R1: {a:?} has a good invitation to {g:?}, where they were, and is not in it any more"
+                ));
             }
         }
         // Every device of a person is in every group of that person, with nobody's help.

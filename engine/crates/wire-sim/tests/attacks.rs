@@ -1,6 +1,7 @@
 //! The real engine against a server, a member or a stranger that cheats. The numbers are those of Part 9 of
 //! docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md.
 
+use ed25519_dalek::SigningKey;
 use k256::ecdsa::SigningKey as AccountKey;
 use openmls::prelude::{tls_codec::*, *};
 use openmls_rust_crypto::OpenMlsRustCrypto;
@@ -607,6 +608,63 @@ fn what_was_opened_after_the_copy_is_opened_again() {
         assert_eq!(state(e, g), State::Active);
         assert_eq!(texts(e, g), [t]);
     }
+}
+
+/// Somebody came into a channel with an invitation, and its owner had not read it yet when the server went back to before there
+/// was a channel. The owner opens it again without knowing of them; their invitation is still good.
+#[test]
+fn whoever_came_in_with_an_invitation_comes_in_again() {
+    let mut s = Server::default();
+    let (mut a, mut b) = (engine(1), engine(2));
+    s.honest(&mut [&mut a, &mut b]);
+    let copy = s.db.clone();
+    let g = a.open_channel().unwrap();
+    s.honest(&mut [&mut a]);
+    let link = SigningKey::from_bytes(&[9; 32]);
+    let i = a.invite(g, Audience::Link(link.verifying_key().to_bytes()), NOW / 1000 + 86_400).unwrap();
+    b.accept(&Ticket::for_link(i, &link, b.me().device)).unwrap();
+    s.honest(&mut [&mut b]);
+    assert_eq!(state(&b, g), State::Active);
+    b.send(g, 1, b"I am in", NOW).unwrap();
+    s.honest(&mut [&mut b]);
+    // They are the first to notice, and there is nobody to ask.
+    s.put_back(&copy);
+    s.honest(&mut [&mut b]);
+    assert_eq!(state(&b, g), State::Out);
+    assert_eq!(troubles(&b), ["the server went back to an older copy of itself", "a group that is not there"]);
+    assert!(b.wake_at().unwrap().is_some_and(|at| at > NOW), "it looks again by itself");
+    s.honest(&mut [&mut a]);
+    assert_eq!(a.members(g).unwrap().len(), 1);
+    s.honest(&mut [&mut b, &mut a]);
+    assert_eq!((state(&b, g), a.members(g).unwrap().len()), (State::Active, 2));
+    assert_eq!(texts(&a, g), ["I am in"]);
+    assert_eq!(b.wake_at().unwrap(), None);
+}
+
+/// The owner of a channel puts somebody out on one device. Another device of theirs, that is not in yet and does not know whose
+/// the channel is, says that they leave. They stay, and whoever was put out goes.
+#[test]
+fn the_owner_of_a_channel_does_not_leave_it_by_mistake() {
+    let mut s = Server::default();
+    let (mut a, mut b, mut c, g) = three(&mut s);
+    assert!(a.leave(g, NOW).is_err());
+    let setup = Setup::open(Connection::open_in_memory().unwrap(), randomness(77)).unwrap();
+    let mut chain = a.chain().to_vec();
+    chain.push(sign(&account(1), setup.statement(address_of(account(1).verifying_key()), &chain, NOW).unwrap()));
+    let mut a2 = setup.admit(&chain).unwrap();
+    while !a2.chats().unwrap().iter().any(|x| x.group == g) {
+        let r = a2.next_request(NOW).unwrap().expect("something to ask");
+        let answer = s.ask(a2.me().device, r.clone());
+        a2.handle(&r, answer, NOW).unwrap();
+    }
+    a2.leave(g, NOW).unwrap();
+    a.put_out(g, c.me().account).unwrap();
+    s.honest(&mut [&mut a2]);
+    s.honest(&mut [&mut b, &mut c, &mut a, &mut a2]);
+    let owner = a.me().account;
+    let inside: Vec<_> = b.members(g).unwrap().iter().map(|m| m.account).collect();
+    assert_eq!(inside.iter().filter(|x| **x == owner).count(), 2, "both devices of the owner");
+    assert_eq!((state(&a, g), state(&a2, g), state(&c, g)), (State::Active, State::Active, State::Out));
 }
 
 /// Two people open the same chat at once and the other one is first. Before this device comes into it the server goes back to

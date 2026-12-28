@@ -317,13 +317,25 @@ async fn one_person_gives_hard_work(p: &Place, rng: &mut Rng) -> Try {
     let mut ws = me.enter(&p.url).await?;
     let group = me.engine.open_channel()?;
     me.settle(&mut ws).await?;
+    let mut people = Vec::new();
     for _ in 0..MANY {
-        me.engine.add(group, Person::known(&p.url, rng).await?.account())?;
+        people.push(Person::known(&p.url, rng).await?.account());
+        me.engine.add(group, people[people.len() - 1])?;
     }
     me.settle(&mut ws).await?;
-    let inside = me.engine.members(group)?.len();
-    if inside <= MANY {
-        return Err(format!("the group was not made: {inside}").into());
+    // What could not be done at the first try is tried again a few seconds later, and here nobody has to wait for more than that.
+    let patience = Instant::now() + Duration::from_secs(90);
+    while me.engine.members(group)?.len() <= MANY && Instant::now() < patience {
+        sleep(Duration::from_millis(500)).await;
+        me.go_on(&mut ws).await?;
+    }
+    let inside = me.engine.members(group)?;
+    if inside.len() <= MANY {
+        let out = people.iter().position(|a| !inside.iter().any(|m| m.account == *a));
+        let (when, why) = (me.engine.wake_at()?, me.engine.troubles()?);
+        return Err(
+            format!("the group was not made: {}. Out is {out:?}, next try {when:?}, {why:?}", inside.len()).into()
+        );
     }
     me.engine.change_rules(group, |r| r.members_invite = !r.members_invite)?;
     let bad = loop {

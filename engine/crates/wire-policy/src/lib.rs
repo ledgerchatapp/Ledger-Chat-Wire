@@ -163,6 +163,10 @@ impl GroupPolicy {
             _ => Err(Deny::BadPolicy),
         }
     }
+    /// Whether the others take this person out when they ask for it. The owner of a channel stays.
+    pub fn may_leave(&self, a: &AccountId) -> bool {
+        self.kind != Kind::Channel || !self.is_owner(a)
+    }
     pub fn is_owner(&self, a: &AccountId) -> bool {
         self.owners.0.contains(a)
     }
@@ -254,7 +258,8 @@ pub fn check_commit(v: &CommitView<'_>) -> Result<Change, Deny> {
     let mut left: BTreeSet<AccountId> = BTreeSet::new();
     for l in &v.evidence.leaves.0 {
         let who = v.all.iter().find(|m| m.device == l.device).ok_or(Deny::NotAllowedToRemove)?;
-        if !l.is_good(v.group) {
+        // The owner of a channel does not go: nobody could let anybody in, put anybody out or open it again.
+        if !l.is_good(v.group) || !policy.may_leave(&who.account) {
             return Err(Deny::NotAllowedToRemove);
         }
         left.insert(who.account);

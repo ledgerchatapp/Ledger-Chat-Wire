@@ -36,6 +36,7 @@ CREATE INDEX IF NOT EXISTS outbox_order ON outbox(grp, n);
 CREATE TABLE IF NOT EXISTS heard(grp BLOB NOT NULL, device BLOB NOT NULL, counter INTEGER NOT NULL, PRIMARY KEY(grp, device)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS trouble(n INTEGER PRIMARY KEY AUTOINCREMENT, grp BLOB NOT NULL, seq INTEGER NOT NULL, what TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS gone(grp BLOB NOT NULL, device BLOB NOT NULL, PRIMARY KEY(grp, device)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS seek(grp BLOB PRIMARY KEY, since INTEGER NOT NULL, at INTEGER NOT NULL, tries INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS revoked(device BLOB PRIMARY KEY, statement BLOB NOT NULL) WITHOUT ROWID;
 ";
 
@@ -169,6 +170,11 @@ pub(crate) fn put_group(db: &Connection, id: GroupId, state: State, cursor: u64)
     let q = "INSERT INTO grp(id, state, cursor, changed, since) VALUES(?1, ?2, ?3, ?3, ?3)
              ON CONFLICT(id) DO UPDATE SET state = ?2, cursor = ?3, changed = ?3, since = ?3, last = NULL, doubt = 0";
     db.execute(q, params![id.0, state as i64, cursor])?;
+    Ok(())
+}
+/// Nobody looks for this group any more.
+pub(crate) fn found(db: &Connection, id: GroupId) -> Res<()> {
+    db.execute("DELETE FROM seek WHERE grp = ?1", [&id.0])?;
     Ok(())
 }
 /// This device has read an entry. The names of the last month are kept: with them it can tell how much of what it read a

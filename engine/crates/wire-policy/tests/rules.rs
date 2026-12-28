@@ -330,6 +330,13 @@ fn who_leaves_is_taken_out_by_anybody() {
         Err(Deny::NotAllowedToRemove),
         "it left another group"
     );
+    let mut owner = nothing();
+    owner.leaves.0.push(Leave::new(&r.d[OWNER].key.0, r.policy.group_id().unwrap()));
+    assert_eq!(
+        room().tries(MEMBER, &owner, &[], &[OWNER], None),
+        Err(Deny::NotAllowedToRemove),
+        "a channel without its owner"
+    );
 }
 
 /// Coming in with nobody there to open the door.
