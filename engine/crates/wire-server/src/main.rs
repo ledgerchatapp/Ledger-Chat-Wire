@@ -307,7 +307,7 @@ async fn inside(listener: TcpListener, shared: Arc<Shared>) {
 
 #[tokio::main]
 async fn main() -> Result<(), Fault> {
-    let db = pg::Database::new(env("WIRE_DATABASE_URL", None)?, std::env::var("WIRE_DATABASE_CA").ok().as_deref())?;
+    let db = pg::Database::new(&env("WIRE_DATABASE_URL", None)?, std::env::var("WIRE_DATABASE_CA").ok().as_deref())?;
     let gate = Gate::new(&env("WIRE_TOKEN_KEYS", None)?, &env("WIRE_ISSUER", Some("https://ledgerchat.org"))?)?;
     let name = env("WIRE_NAME", Some("org.ledgerchat.wire"))?;
     let origins = env("WIRE_ORIGINS", Some("https://ledgerchat.org,https://www.ledgerchat.org"))?
@@ -320,8 +320,14 @@ async fn main() -> Result<(), Fault> {
     let (jobs, queue) = std_mpsc::sync_channel(QUEUE);
     let queue = Arc::new(Mutex::new(queue));
     let shared = Arc::new(Shared { gate, name, origins, jobs, hub: Hub::default(), count: Counters::default() });
-    let days = db.clone();
-    tokio::task::spawn_blocking(move || pg::keep_days(&mut days.connect()?, now_ms(), keep)).await?.map_err(|e| e.0)?;
+    // A database that is being made, that is waking up or that has just moved is not there yet. It is waited for, and said.
+    loop {
+        let days = db.clone();
+        let made = move || pg::keep_days(&mut days.connect()?, now_ms(), keep);
+        let Err(e) = tokio::task::spawn_blocking(made).await? else { break };
+        log(&format!("waiting for the database: {}", e.0));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
     for _ in 0..workers {
         let (db, queue, shared) = (db.clone(), queue.clone(), shared.clone());
         std::thread::spawn(move || work(&db, &queue, &shared));

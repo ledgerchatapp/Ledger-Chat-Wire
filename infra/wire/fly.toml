@@ -1,6 +1,6 @@
 # Our own message server on fly.io. It is NOT the fly.toml of the root, which is the XMTP backend (plan B until 15 January).
 # Always from the root of the repository, and always by hand:
-#   fly deploy engine --config infra/wire/fly.toml --dockerfile infra/wire/Dockerfile
+#   node scripts/wire/deploy.mjs
 app = "ledgerchat-wire"
 primary_region = "fra"
 kill_signal = "SIGTERM"
@@ -11,8 +11,10 @@ kill_timeout = 10
   WIRE_ISSUER = "https://ledgerchat.org"
   WIRE_ORIGINS = "https://ledgerchat.org,https://www.ledgerchat.org"
   WIRE_KEEP_DAYS = "90"
-  # Connections to PostgreSQL: this many, and one more that listens, on each machine.
-  WIRE_WORKERS = "8"
+  # The database of fly.io shows a certificate that every system knows, with its own name. Any other is refused.
+  WIRE_DATABASE_CA = "system"
+  # Connections to PostgreSQL: this many, and one more that listens, on each machine. The Developer plan gives 20 in all.
+  WIRE_WORKERS = "6"
 
 # One machine at a time: whoever was on it goes to the other and asks for what it missed.
 [deploy]
@@ -43,7 +45,7 @@ kill_timeout = 10
   method = "get"
   interval = "15s"
   timeout = "3s"
-  grace_period = "20s"
+  grace_period = "60s"
 
 [[vm]]
   size = "shared-cpu-1x"

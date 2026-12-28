@@ -6,7 +6,7 @@ XMTP cierra su red el **1 de febrero de 2027**. El servidor de XMTP en fly.io se
 
 ## Antes, en este orden
 
-1. **Desplegar el servidor.** `infra/wire/README.md`, «First time». Cuesta dinero y es tu cuenta. Al acabar, `fly logs -a ledgerchat-wire` dice `{"what":"ready"}` una vez por máquina.
+1. **Desplegar el servidor.** En la carpeta del repositorio: `node scripts/wire/deploy.mjs`. Dice qué va a crear y cuánto cuesta, y no hace nada hasta que escribes SI. Unos 13 $ al mes para probar. Antes del paso 5 hay que subir la base de datos al plan Basic, y serán unos 50 $.
 2. **La llave en Railway.** `WIRE_JWT_PRIVATE_JWK`, con el contenido de `private.jwk.json`. Después borra ese fichero. Con esto solo, la app sigue en XMTP.
 3. **Un entorno de prueba.** Otra versión de la app con `NEXT_PUBLIC_WIRE=on` y `NEXT_PUBLIC_WIRE_URL=wss://…`. Ese dominio tiene que estar en `WIRE_ORIGINS` de `infra/wire/fly.toml`.
 4. **Probarlo con móviles de verdad**, un iPhone y un Android, con una cuenta que tenga historial: entrar, ver los mensajes de antes, escribir a otra persona, cerrar la app a la fuerza y volver.
@@ -18,6 +18,7 @@ XMTP cierra su red el **1 de febrero de 2027**. El servidor de XMTP en fly.io se
 | ¿«Message engine» está en verde en `main`? | Sí, en los tres navegadores |
 | ¿El entorno de prueba lleva una semana sin perder un mensaje? | Sí |
 | ¿El historial llegó entero en el iPhone y en el Android? | Sí |
+| ¿Está la base de datos en el plan Basic, con copias de diez días? | Sí |
 | ¿Se ha restaurado una copia de la base de datos de verdad? | Sí, con `infra/wire/restore-drill.sh` |
 | ¿Cuántas cuentas entran con una cartera que es un contrato? | Contadas, y avisadas. Hoy no pueden entrar |
 
