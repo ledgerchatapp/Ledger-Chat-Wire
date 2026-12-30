@@ -870,6 +870,26 @@ fn the_name_of_a_group_is_for_its_people_and_from_its_admins() {
     assert!(!server.windows(9).any(|w| w == b"The heron"));
 }
 
+/// Few are asked to wait little: whoever comes in by itself does not see a group without a name while two devices wait
+/// for each other. The chat takes a group without a name for one that has none after ten seconds (lib/wire/client.ts).
+#[test]
+fn whoever_comes_in_by_itself_is_told_at_once_in_a_small_group() {
+    for seed in 0..12 {
+        let mut s = Server::default();
+        let mut a = engine(1);
+        s.honest(&mut [&mut a]);
+        a.set(&[("theme", b"dark")], NOW).unwrap();
+        s.honest(&mut [&mut a]);
+        let setup = Setup::open(Connection::open_in_memory().unwrap(), randomness(100 + seed)).unwrap();
+        let st = setup.statement(address_of(account(1).verifying_key()), a.chain(), NOW).unwrap();
+        let mut second = setup.admit(&[a.chain(), &[sign(&account(1), st)]].concat()).unwrap();
+        s.honest(&mut [&mut second]);
+        s.serve(&mut a, &mut |_, r| r);
+        let at = a.wake_at().unwrap().expect("it owes a word to the new one");
+        assert!((NOW + 500..NOW + 1_000).contains(&at), "seed {seed}: {} ms", at - NOW);
+    }
+}
+
 /// The settings of a person reach their devices, also one that comes later, and nobody else.
 #[test]
 fn settings_follow_the_person() {

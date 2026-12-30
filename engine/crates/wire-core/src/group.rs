@@ -26,6 +26,10 @@ const KEY_PACKAGE_DAYS: u64 = 84;
 /// A group that the server lost is looked for after a minute, five, half an hour, and then four times a day for a month.
 const SEEK_MS: [u64; 4] = [60_000, 300_000, 1_800_000, 21_600_000];
 const SEEK_FOR_MS: u64 = 30 * 86_400_000;
+/// Whoever came in by itself is told what the group is called after a while that grows with the devices in it. Even in the
+/// largest one it is less than what the chat waits for a name, ten seconds (NAMELESS_MS in lib/wire/client.ts).
+const TELL_EACH_MS: u64 = 100;
+const TELL_MS: u64 = 8_000;
 /// With the second in which they were made behind, the names of the keys that were left for others.
 const KEYS_MADE: &str = "keys/";
 type KeyNames = List<Blob<64>, 64>;
@@ -579,8 +583,9 @@ impl Tools {
             return db::put_group(db, id, State::Out, e.seq);
         }
         if by_itself {
-            // Nobody let it in, so nobody in particular tells it. Not all of them at once.
-            let wait = u64::from(u16::from_be_bytes(self.random())) % 20_000;
+            // Nobody let it in, so nobody in particular tells it. Not all of them at once: the more they are, the longer.
+            let longest = TELL_MS.min(TELL_EACH_MS * all.len().max(1) as u64);
+            let wait = u64::from(u16::from_be_bytes(self.random())) % longest;
             extra::owe(db, id, now + 500 + wait)?;
         }
         for l in &evidence.leaves.0 {
