@@ -27,9 +27,13 @@ Variables de `ledger-chat-prueba`, y ninguna más:
 | `WIRE_JWT_PRIVATE_JWK` | `${{humanity-ledger.WIRE_JWT_PRIVATE_JWK}}` |
 | `DATABASE_URL` | `${{Postgres-prueba.DATABASE_URL}}` |
 | `REDIS_URL` | `${{Redis-prueba.REDIS_URL}}` |
+| `NEXT_PUBLIC_CHAT_WITHOUT_DOCUMENT` | `on` |
+| `NEXT_PUBLIC_HUMAN_GATE` | `1` |
 | `PORT` | `3000` |
 
 Los demás secretos los saca sola de la dirección de su base de datos (`start.sh`).
+
+Las dos últimas son las de ledgerchat.org. **Sin ellas, desde el 1 de enero la copia pide el pasaporte** a quien entra con una wallet o con una llave nueva, y nadie llega al chat (`docs/audit/VERIFICATION_2026-12-30_COPIA_DE_PRUEBA.md`).
 
 ## Que el servidor la deje entrar
 
@@ -45,6 +49,8 @@ La próxima vez que se despliegue sin `--test-copy`, la copia deja de poder entr
 ## Probarla
 
 **Sola, desde GitHub:** Actions › «Two people, live» › Run workflow, con la dirección de la copia. Dos personas nuevas entran, se escriben, se quedan sin red, cierran y vuelven, en Chromium, Firefox y el motor de Safari. Dice cuánto tarda cada mensaje por internet.
+
+Esas dos personas son un programa, y la comprobación de presencia está para que un programa no pase. Por eso se lanza **antes** de dar la dirección a nadie, con la copia desplegada sin `NEXT_PUBLIC_HUMAN_GATE` y con `PERSONHOOD_REQUIRED=off`. Al acabar se deja como en la tabla. `PERSONHOOD_REQUIRED=off` **nunca** va en ledgerchat.org: apaga la comprobación de una persona, una cuenta.
 
 **Con el iPhone y el Android**, cada uno con su cuenta:
 
