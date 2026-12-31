@@ -176,12 +176,11 @@ impl Engine {
         // What this device knew and the server has lost with a copy: it is signed, so anybody can tell it.
         let known = extra::person(clean(&self.db)?, &a.0)?.unwrap_or_default();
         let goes_on = known.iter().zip(&p.chain.0).all(|(k, g)| k.statement == g.statement);
-        let lost = known.get(p.chain.0.len()..).filter(|l| goes_on && !l.is_empty());
-        let more = lost.and_then(|l| Devices::from_chain(a, &known).ok().map(|d| (l, d)));
-        let (devices, chain) = match more {
-            Some((lost, devices)) => {
+        let longer = goes_on && known.len() > p.chain.0.len();
+        let (devices, chain) = match if longer { Devices::from_chain(a, &known).ok() } else { None } {
+            Some(devices) => {
                 // The last of the list is the first to go.
-                self.ask.retell.extend(lost.iter().rev().cloned());
+                self.ask.retell.extend(known.iter().skip(p.chain.0.len()).rev().cloned());
                 (devices, &known)
             }
             None => (proof.devices, &p.chain.0),

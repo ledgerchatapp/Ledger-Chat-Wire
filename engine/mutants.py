@@ -51,7 +51,7 @@ MUTANTS = [
     ("log: the keys of any device are good", f"{CORE}/log.rs", "offered.retain(|o| good.contains(&o.device));", "let _ = good;"),
     ("log: it writes before looking up who came in", f"{CORE}/group.rs", "if self.log.is_some() && db.query_row(q, [&id.0], |r| r.get(0))? {", "if db.query_row::<bool, _, _>(q, [&id.0], |r| r.get(0))? && false {"),
     ("log: what was taken back is not noticed", f"{CORE}/log.rs", "e == era && !still_there(n, &h)", "e == era && !still_there(n, &h) && n > 1_000"),
-    ("log: what a copy lost is not told again", f"{CORE}/log.rs", "self.ask.retell.extend(lost.iter().rev().cloned());", "let _ = lost;"),
+    ("log: what a copy lost is not told again", f"{CORE}/log.rs", "self.ask.retell.extend(known.iter().skip(p.chain.0.len()).rev().cloned());", ""),
     ("log: nobody says what they saw", f"{CORE}/log.rs", "write(db, t, group, KIND_LOG, &seen, now_ms).map(|_| ())", "let _ = seen; Ok(())"),
     ("log: what others saw is taken from anybody", f"{CORE}/log.rs", "is_ok_and(|h| h.is_signed_by(&key))", "is_ok_and(|h| key.len() == 32 && h.size > 0)"),
     ("log: the server keeps a statement and does not write it down", f"{SERVER}/lib.rs", "for c in tx.not_logged(account)? {", "for c in tx.not_logged(account)?.into_iter().skip(1) {"),
