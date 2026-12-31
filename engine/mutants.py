@@ -44,6 +44,18 @@ MUTANTS = [
     ("copy: nobody with an invitation looks for the channel again", f"{CORE}/engine.rs", "|| t.look_again(db, *g, now_ms)?", ""),
     ("the owner of a channel can be taken out of it by mistake", "crates/wire-policy/src/lib.rs", "self.kind != Kind::Channel || !self.is_owner(a)", "self.kind != Kind::Channel || a.0.len() > 1"),
     ("the other devices are not told of a new group", f"{SERVER}/lib.rs", "notices.push((d, Push::Group(GroupHead { group: row.id, last_seq: row.last_seq })));", ""),
+    ("log: a chain that is not the one in the log is believed", "crates/wire-log/src/watch.rs", "if says != given {", "if false && says != given {"),
+    ("log: a log that is not the one of before is followed", "crates/wire-log/src/watch.rs", "if !verify_since(s.size, &s.root, h.size, &h.root, &p.since.0) {", "if false {"),
+    ("log: anybody signs it", "crates/wire-log/src/watch.rs", "if !h.is_signed_by(&self.key) {", "if false {"),
+    ("log: two histories pass for one", "crates/wire-log/src/watch.rs", "true => Compared::Two,", "true => Compared::One,"),
+    ("log: the keys of any device are good", f"{CORE}/log.rs", "offered.retain(|o| good.contains(&o.device));", "let _ = good;"),
+    ("log: it writes before looking up who came in", f"{CORE}/group.rs", "if self.log.is_some() && db.query_row(q, [&id.0], |r| r.get(0))? {", "if db.query_row::<bool, _, _>(q, [&id.0], |r| r.get(0))? && false {"),
+    ("log: what was taken back is not noticed", f"{CORE}/log.rs", "e == era && !still_there(n, &h)", "e == era && !still_there(n, &h) && n > 1_000"),
+    ("log: what a copy lost is not told again", f"{CORE}/log.rs", "self.ask.retell.extend(lost.iter().rev().cloned());", "let _ = lost;"),
+    ("log: nobody says what they saw", f"{CORE}/log.rs", "write(db, t, group, KIND_LOG, &seen, now_ms).map(|_| ())", "let _ = seen; Ok(())"),
+    ("log: what others saw is taken from anybody", f"{CORE}/log.rs", "is_ok_and(|h| h.is_signed_by(&key))", "is_ok_and(|h| key.len() == 32 && h.size > 0)"),
+    ("log: the server keeps a statement and does not write it down", f"{SERVER}/lib.rs", "for c in tx.not_logged(account)? {", "for c in tx.not_logged(account)?.into_iter().skip(1) {"),
+    ("log: it goes on after a copy as if nothing had happened", f"{SERVER}/mem.rs", "(self.book, self.pieces, self.records) = (None, Memory::default(), Vec::new());", ""),
 ]
 
 def main():
@@ -73,7 +85,7 @@ def main():
             by_a_test = ""
             if not run.returncode:
                 # Bad luck did not get there in these seeds. There may be a test that goes straight to it.
-                tests = subprocess.run(["cargo", "test", "-q", "--release", "-p", "wire-sim", "--test", "attacks", "--target-dir", target], cwd=copy, capture_output=True, text=True)
+                tests = subprocess.run(["cargo", "test", "-q", "--release", "-p", "wire-sim", "-p", "wire-log", "--test", "attacks", "--test", "log", "--target-dir", target], cwd=copy, capture_output=True, text=True)
                 by_a_test = next((l for l in tests.stdout.splitlines() if l.startswith("test ") and "FAILED" in l), "failed" if tests.returncode else "")
             print(f"{'seen  ' if run.returncode or by_a_test else 'MISSED'} {name}: {(seen or by_a_test)[:110]}", flush=True)
             if not run.returncode and not by_a_test:

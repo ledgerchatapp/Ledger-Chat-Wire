@@ -16,6 +16,7 @@ openmls_sqlite_storage.workspace = true
 openmls_traits.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
+wire-log.workspace = true
 wire-policy.workspace = true
 wire-types.workspace = true
 

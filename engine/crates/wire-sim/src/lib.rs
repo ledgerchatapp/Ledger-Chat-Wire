@@ -12,6 +12,7 @@ use k256::ecdsa::SigningKey as AccountKey;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 use wire_core::{Engine, Setup, State};
+use wire_log::{Audit, Watch};
 use wire_server::{mem::MemDb, store::Tx, Notice, Service};
 use wire_types::*;
 
@@ -107,7 +108,20 @@ impl std::ops::AddAssign for Counts {
 }
 
 #[cfg(feature = "postgres")]
-const TABLES: [&str; 8] = ["statement", "device", "key_package", "grp", "entry", "seat", "person", "welcome"];
+const TABLES: [&str; 12] = [
+    "statement",
+    "device",
+    "key_package",
+    "grp",
+    "entry",
+    "seat",
+    "person",
+    "welcome",
+    "account_log",
+    "log_entry",
+    "log_run",
+    "log_node",
+];
 
 /// Where the service keeps things: in memory, or in a real PostgreSQL.
 pub enum Store {
@@ -175,9 +189,16 @@ impl Store {
     }
 }
 
+/// What the log of accounts is signed with in here.
+pub fn log_key() -> SigningKey {
+    SigningKey::from_bytes(&[42; 32])
+}
+
 pub struct World {
     rng: Rng,
     now: u64,
+    /// In three worlds of each four, devices have the key of the log of accounts.
+    log: Option<[u8; 32]>,
     service: Service,
     db: Store,
     groups: BTreeSet<GroupId>,
@@ -217,10 +238,12 @@ impl World {
                 Person { id: AccountId::of(&address_of(key.verifying_key())), key, chain: Vec::new() }
             })
             .collect();
+        let log = (seed % 4 != 1).then(|| log_key().verifying_key().to_bytes());
         Self {
             rng,
             now: 1_800_000_000_000,
-            service: Service::default(),
+            service: if log.is_some() { Service::with_log(log_key()) } else { Service::default() },
+            log,
             db,
             groups: BTreeSet::new(),
             people,
@@ -247,7 +270,10 @@ impl World {
         }
         p.chain = chain;
         let id = setup.device();
-        let engine = setup.admit(&p.chain).unwrap();
+        let mut engine = setup.admit(&p.chain).unwrap();
+        if let Some(k) = self.log {
+            engine.trust_log(k).unwrap();
+        }
         let skew = self.rng.below(240_000) as i64 - 120_000;
         self.devices.push(Device {
             person,
@@ -383,6 +409,9 @@ impl World {
                 }
                 dev.seed = dev.seed.wrapping_add(1);
                 engine = Setup::open(disk, randomness(dev.seed)).unwrap().start().unwrap().unwrap();
+                if let Some(k) = self.log {
+                    engine.trust_log(k).unwrap();
+                }
                 dev.asked = None;
             } else {
                 self.counts.failed_writes += 1;
@@ -729,7 +758,31 @@ impl World {
                 return Err("L4: two devices in the same epoch do not share its secret".into());
             }
         }
+        self.check_log()?;
         self.check_people()
+    }
+
+    /// L13: the log of accounts is the one that comes out of reading its entries one by one, and says of everybody what the
+    /// server says.
+    fn check_log(&mut self) -> Result<(), Broken> {
+        let (Store::Mem(db), Some(key)) = (&mut self.db, self.log) else { return Ok(()) };
+        if !db.log_has_begun().unwrap() {
+            return Ok(());
+        }
+        let mut audit: Option<Audit> = None;
+        for p in &self.people {
+            let q = Request::Prove(Question { account: p.id, seen: None });
+            let done =
+                self.service.handle(db.as_mut(), DeviceId([0; 32]), q, self.now).map_err(|e| format!("{e:?}"))?;
+            let Response::Proven(proven) = done.0 else { return Err("L13: an account without a proof".into()) };
+            Watch::new(key, None).check(p.id, &proven, self.now).map_err(|e| format!("L13: {e}"))?;
+            let audit = audit.get_or_insert_with(|| Audit::new(proven.head.era));
+            for (r, c) in &db.records()[audit.size() as usize..] {
+                audit.next(r, c).map_err(|e| format!("L13: {e:?}"))?;
+            }
+            audit.is(&proven.head).map_err(|e| format!("L13: {e:?}"))?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -887,6 +940,7 @@ impl World {
                     // whoever it was for had already used it.
                     || self.counts.restored > 0
                         && (w == "the server went back to an older copy of itself"
+                            || w == "the server began its log of accounts again"
                             || w == "a welcome that could not be opened")
             };
             if let Some(t) = bad.iter().find(|t| !expected(&t.what)) {

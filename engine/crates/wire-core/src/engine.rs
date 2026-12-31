@@ -2,6 +2,7 @@ use crate::content::{Content, KIND_LEAVE, MAX_BODY};
 use crate::db::{self, State};
 use crate::extra::{self, Profile, Setting, Settings, KIND_PROFILE, KIND_SETTINGS};
 use crate::group::{has_readers, ticket_key, want, Intent, Live, Me, Random, Tools};
+use crate::log::{self, Accounts, MayAdd};
 use crate::{Error, Res};
 use ed25519_dalek::SigningKey;
 use openmls_rust_crypto::RustCrypto;
@@ -92,12 +93,14 @@ impl Setup {
             known: BTreeMap::new(),
             random: self.random,
             news: Vec::new(),
+            log: None,
         };
         let mut e = Engine {
             db: self.db,
             tools,
             chain,
             ask: Ask::default(),
+            accounts: Accounts::default(),
             heads: BTreeMap::new(),
             strikes: BTreeMap::new(),
             claim: None,
@@ -114,7 +117,7 @@ impl Setup {
 /// Something to ask for. If news of it comes while the question is on its way, the answer may be from before the news:
 /// then it is asked once more. Without this, a message can wait until somebody writes again.
 #[derive(Default)]
-struct Want {
+pub(crate) struct Want {
     now: bool,
     again: bool,
 }
@@ -132,16 +135,16 @@ impl Want {
 
 /// What has to be asked again after every connection.
 #[derive(Default)]
-struct Ask {
+pub(crate) struct Ask {
     register: bool,
     key_packages: bool,
     /// On this connection, the server has said how many it has.
     counted: bool,
     welcomes: Want,
     groups: Want,
-    chains: BTreeMap<AccountId, Want>,
+    pub(crate) chains: BTreeMap<AccountId, Want>,
     /// Statements that take devices out, for a server that may have forgotten them.
-    retell: Vec<SignedStatement>,
+    pub(crate) retell: Vec<SignedStatement>,
     behind: BTreeMap<GroupId, Want>,
     /// The groups that the server lost are looked for on each connection, whatever their hour is.
     seek: bool,
@@ -149,7 +152,7 @@ struct Ask {
     told: BTreeSet<GroupId>,
 }
 impl Ask {
-    fn chain(&mut self, a: AccountId) {
+    pub(crate) fn chain(&mut self, a: AccountId) {
         self.chains.entry(a).or_default().raise();
     }
     fn behind(&mut self, g: GroupId) {
@@ -168,9 +171,10 @@ fn settle<K: Ord>(all: &mut BTreeMap<K, Want>, k: &K) {
 
 pub struct Engine {
     pub(crate) db: Connection,
-    tools: Tools,
+    pub(crate) tools: Tools,
     chain: Vec<SignedStatement>,
-    ask: Ask,
+    pub(crate) ask: Ask,
+    pub(crate) accounts: Accounts,
     heads: BTreeMap<GroupId, u64>,
     strikes: BTreeMap<(GroupId, u64), u8>,
     /// The change that the key packages on their way are for.
@@ -208,6 +212,8 @@ pub enum News {
     /// It is known now which devices an account has, or that it has none.
     Person(AccountId),
     Settings,
+    /// Something about the log of accounts: [`Engine::troubles`] says what.
+    Log,
 }
 /// Which messages of a group. The hours are those of the server, in milliseconds, and are left out of the range.
 #[derive(Clone, Copy, Debug)]
@@ -245,7 +251,14 @@ pub(crate) fn clean(db: &Connection) -> Res<&Connection> {
 }
 
 /// Puts a message where it waits for its turn.
-fn write(db: &Connection, t: &mut Tools, group: GroupId, kind: u16, body: &[u8], now_ms: u64) -> Res<MessageId> {
+pub(crate) fn write(
+    db: &Connection,
+    t: &mut Tools,
+    group: GroupId,
+    kind: u16,
+    body: &[u8],
+    now_ms: u64,
+) -> Res<MessageId> {
     let id = t.random();
     write_as(db, t, group, id, kind, body, now_ms)
 }
@@ -339,6 +352,7 @@ impl Engine {
         self.ask.groups.raise();
         self.ask.chain(self.me().account);
         self.claim = None;
+        self.accounts.connected();
     }
     /// What the server says without being asked.
     pub fn heard(&mut self, p: &Push) -> Res<()> {
@@ -421,7 +435,11 @@ impl Engine {
             if db.query_row(q, params![group.0, t.me.member.device.0, id], |r| r.get(0))? {
                 return Ok(id);
             }
-            write_as(db, t, group, id, kind, body, now_ms)
+            write_as(db, t, group, id, kind, body, now_ms)?;
+            if kind < extra::KIND_HIDDEN {
+                log::tell(db, t, group, now_ms)?;
+            }
+            Ok(id)
         })
     }
 
@@ -565,8 +583,10 @@ impl Engine {
     pub fn wake_at(&self) -> Res<Option<u64>> {
         let q = "SELECT min(at) FROM (SELECT o.at FROM owed o JOIN grp g ON g.id = o.grp WHERE g.state = 2
                  UNION ALL SELECT i.retry_at FROM intent i JOIN grp g ON g.id = i.grp WHERE g.state = 2
+                 UNION ALL SELECT at FROM overheard WHERE at > 0
                  UNION ALL SELECT s.at FROM seek s JOIN grp g ON g.id = s.grp WHERE g.state = 5)";
-        Ok(clean(&self.db)?.query_row(q, [], |r| r.get(0))?)
+        let at: Option<u64> = clean(&self.db)?.query_row(q, [], |r| r.get(0))?;
+        Ok(at.into_iter().chain(self.accounts.ask_again_at()).min())
     }
 
     // ---- How a group is called, and the settings of a person --------------------------------------------------------
@@ -731,9 +751,13 @@ impl Engine {
             self.ask.welcomes.asked();
             return Ok(Some(Request::FetchWelcomes(self.welcome_number()?)));
         }
+        self.look_them_up(now_ms)?;
         if let Some((a, w)) = self.ask.chains.iter_mut().next() {
             w.asked();
-            return Ok(Some(Request::GetChain(*a)));
+            return Ok(Some(self.accounts.ask(*a)));
+        }
+        if let Some(r) = self.hold(now_ms)? {
+            return Ok(Some(r));
         }
         if self.ask.seek {
             self.step(|db, _| Ok(db.execute("UPDATE seek SET at = 0", [])?))?;
@@ -789,6 +813,18 @@ impl Engine {
             let Some((n, what)) = next else { return Ok(None) };
             let what = Intent::from_bytes(&what).map_err(|_| Error::No("a change that cannot be read"))?;
             if let Intent::Add(a) = what {
+                match self.may_add(a, now_ms) {
+                    MayAdd::Yes => {}
+                    MayAdd::AskFirst => {
+                        self.ask.chain(a);
+                        self.ask.chains.entry(a).or_default().asked();
+                        return Ok(Some(self.accounts.ask(a)));
+                    }
+                    MayAdd::NotNow => {
+                        self.later(n, now_ms)?;
+                        continue;
+                    }
+                }
                 self.claim = Some((g, n, a));
                 return Ok(Some(Request::ClaimKeyPackages(a)));
             }
@@ -848,7 +884,10 @@ impl Engine {
         let sealed = self.step(|db, t| {
             let (policy, all) = (t.policy(db, g)?, t.members(db, g)?);
             // Nobody on the other side yet. It waits here, and is seen waiting.
-            if has_readers(&policy, &t.me.member, &all) && t.may_speak(db, g, &policy, &all)? {
+            if has_readers(&policy, &t.me.member, &all)
+                && t.is_sure(db, g, &all)?
+                && t.may_speak(db, g, &policy, &all)?
+            {
                 t.seal(db, g)
             } else {
                 Ok(Vec::new())
@@ -913,6 +952,12 @@ impl Engine {
             (Request::FetchWelcomes(_), Response::Welcomes(all)) => self.welcomes(&all.0),
             (Request::ListGroups, Response::Groups(all)) => self.groups(&all.0),
             (Request::GetChain(a), Response::Chain(c)) => self.chain_of(*a, &c.0),
+            (Request::Prove(q), Response::Proven(p)) => self.proven(q, *p, now_ms),
+            (Request::Prove(q), _) => {
+                self.not_proven(q.account, "the server does not show its log of accounts", now_ms)
+            }
+            (Request::LogPath(s), Response::LogPath(p)) => self.path(s, Some(&p.0), now_ms),
+            (Request::LogPath(s), _) => self.path(s, None, now_ms),
             (Request::GetChain(a), _) => {
                 settle(&mut self.ask.chains, a);
                 Ok(())
@@ -1060,7 +1105,10 @@ impl Engine {
         Ok(())
     }
 
-    fn chain_of(&mut self, a: AccountId, chain: &[SignedStatement]) -> Res<()> {
+    pub(crate) fn forget_question(&mut self, a: &AccountId) {
+        settle(&mut self.ask.chains, a);
+    }
+    pub(crate) fn chain_of(&mut self, a: AccountId, chain: &[SignedStatement]) -> Res<()> {
         let revoked = Devices::from_chain(a, chain).map(|d| d.revoked).unwrap_or_default();
         let papers: Vec<&SignedStatement> =
             chain.iter().filter(|s| !s.statement.admit && revoked.contains(&s.statement.device)).collect();
@@ -1186,6 +1234,7 @@ impl Engine {
                             db::set_meta(db, &ticket_key(g), &used)?;
                             db.execute("UPDATE grp SET ticket = NULL WHERE id = ?1", [&g.0])?;
                         }
+                        t.came_in(db, g)?;
                         t.settle(db, g, true)
                     }
                     // Not found: the server had it a moment ago, and went back to before it. It is asked for again, and whoever
@@ -1229,7 +1278,8 @@ impl Engine {
 
     fn claimed(&mut self, a: AccountId, r: Response, now_ms: u64) -> Res<()> {
         let Some((g, n, whose)) = self.claim.take().filter(|c| c.2 == a) else { return Ok(()) };
-        let offered = if let Response::KeyPackages(k) = r { k.0 } else { Vec::new() };
+        let mut offered = if let Response::KeyPackages(k) = r { k.0 } else { Vec::new() };
+        self.only_proven(a, &mut offered);
         let inside = self.members(g)?.iter().any(|m| m.account == whose);
         if offered.is_empty() && !inside {
             return self.later(n, now_ms); // not here yet

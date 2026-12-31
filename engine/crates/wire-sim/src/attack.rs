@@ -22,7 +22,7 @@ use tokio_tungstenite::{
 };
 use wire_core::{Engine, Setup};
 use wire_sim::{
-    net::{forged, hex, now, token, Forged},
+    net::{forged, hex, now, token, token_that_ends, Forged},
     randomness, sign, Rng,
 };
 use wire_types::*;
@@ -122,7 +122,11 @@ impl Person {
         let key = AccountKey::from_slice(&k).unwrap();
         let setup = Setup::open(Connection::open_in_memory().unwrap(), randomness(rng.draw())).unwrap();
         let st = setup.statement(address_of(key.verifying_key()), &[], now()).unwrap();
-        Self { engine: setup.admit(&[sign(&key, st)]).unwrap(), key }
+        let mut engine = setup.admit(&[sign(&key, st)]).unwrap();
+        if std::env::var_os("WIRE_LOG_KEY").is_some() {
+            engine.trust_log(wire_sim::log_key().verifying_key().to_bytes()).unwrap();
+        }
+        Self { engine, key }
     }
     fn account(&self) -> AccountId {
         self.engine.me().account
@@ -730,6 +734,48 @@ async fn a_device_taken_out_goes_on(p: &Place, rng: &mut Rng) -> Try {
     Ok(format!("the next thing that it asks is refused, {} ms later", start.elapsed().as_millis()))
 }
 
+/// W22. The web app is not there: nobody is given a token any more, and the ones that there were are over. In all of this there is
+/// no web app at all; here it is seen what that means for whoever was in, and for whoever comes.
+async fn the_web_app_is_down(p: &Place, rng: &mut Rng) -> Try {
+    const LEFT: u64 = 6;
+    let (mut one, mut two) = (Person::known(&p.url, rng).await?, Person::known(&p.url, rng).await?);
+    let last = |who: &Person| token_that_ends(who.account(), LEFT);
+    let (first, second) = (last(&one), last(&two));
+    let (mut a, h) = hello(&p.url).await?;
+    let (mut b, i) = hello(&p.url).await?;
+    if !let_in(&mut a, Auth::new(one.engine.device_key(), &h, first.clone())).await?
+        || !let_in(&mut b, Auth::new(two.engine.device_key(), &i, second)).await?
+    {
+        return Err("the last tokens were not good".into());
+    }
+    let chat = one.engine.open_dm(two.account())?;
+    one.settle(&mut a).await?;
+    two.settle(&mut b).await?;
+    sleep(Duration::from_secs(LEFT + 3)).await;
+    // Nobody comes in with what is over...
+    let (mut late, h) = hello(&p.url).await?;
+    if let_in(&mut late, Auth::new(one.engine.device_key(), &h, first)).await? {
+        return Err("a token that is over still opens the door".into());
+    }
+    // ...and whoever was in goes on as if nothing.
+    let start = Instant::now();
+    for n in 0..20 {
+        one.engine.send(chat, 1, format!("one {n}").as_bytes(), now())?;
+        one.settle(&mut a).await?;
+        two.engine.send(chat, 1, format!("two {n}").as_bytes(), now())?;
+        two.settle(&mut b).await?;
+    }
+    one.settle(&mut a).await?;
+    let (here, there) = (one.engine.messages(chat, None, 100)?.len(), two.engine.messages(chat, None, 100)?.len());
+    if (here, there) != (40, 40) {
+        return Err(format!("of 40 messages there are {here} and {there}").into());
+    }
+    Ok(format!(
+        "nobody comes in with a token that is over, and those who were in say 40 things in {} ms",
+        start.elapsed().as_millis()
+    ))
+}
+
 /// W18, V-32. After all of the above: is there anybody in the log, or in the counters?
 async fn the_log_says_who(p: &Place, seen: &[String]) -> Try {
     let mut s = TcpStream::connect(&p.counters).await?;
@@ -790,6 +836,7 @@ async fn main() {
     attack!(one_person_gives_hard_work(&p, &mut rng));
     attack!(one_person_fills_the_disk(&p, &mut rng));
     attack!(the_database_fails(&p, &mut rng));
+    attack!(the_web_app_is_down(&p, &mut rng));
     let seen = [hex(&marks.account().0), hex(&marks.engine.me().device.0)];
     attack!(the_log_says_who(&p, &seen));
     std::process::exit(i32::from(failed > 0));

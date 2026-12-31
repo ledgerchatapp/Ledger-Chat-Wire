@@ -62,6 +62,8 @@ pub struct App {
     /// The owner of old groups has to see whether those who were in them have come: now, or at some hour.
     carry: bool,
     carry_at: Option<u64>,
+    /// The key of the log of accounts, which the app brings.
+    log: Option<[u8; 32]>,
 }
 
 fn text(e: impl std::fmt::Display) -> Fail {
@@ -100,10 +102,20 @@ impl App {
             chain_asked: false,
             wants_in: false,
             errands: VecDeque::new(),
+            log: None,
         })
     }
     pub fn account(&self) -> AccountId {
         AccountId::of(&self.address)
+    }
+    /// The key of the log of accounts. From here on, what the server says about the devices of anybody is believed only with its
+    /// proof. It comes with the app: a key that the server gave would prove nothing.
+    pub fn trust_log(&mut self, key: [u8; 32]) -> Result<(), Fail> {
+        self.log = Some(key);
+        match &mut self.who {
+            Who::In(e) => e.trust_log(key).map_err(text),
+            _ => Ok(()), // when it comes in
+        }
     }
     pub fn device(&self) -> Option<DeviceId> {
         match &self.who {
@@ -325,6 +337,7 @@ impl App {
             Ok(s) => {
                 chain.push(s);
                 let mut engine = setup.admit(&chain).map_err(text)?;
+                self.log.map_or(Ok(()), |k| engine.trust_log(k)).map_err(text)?;
                 engine.connected();
                 self.who = Who::In(Box::new(engine));
                 self.notes.push(json!({ "kind": "in" }));
@@ -353,6 +366,7 @@ impl App {
                 News::Group(g) => json!({ "kind": "group", "group": hex(&g.0) }),
                 News::Person(a) => json!({ "kind": "person", "account": hex(&a.0) }),
                 News::Settings => json!({ "kind": "settings" }),
+                News::Log => json!({ "kind": "log" }),
             });
         }
         if e.is_signed_out() && !self.out_of_account {

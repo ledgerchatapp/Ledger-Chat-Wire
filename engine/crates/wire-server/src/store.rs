@@ -1,5 +1,6 @@
 //! What the service asks of a database. Everything a request does happens inside one transaction, or not at all.
 
+use wire_log::{Book, Change, Nodes};
 use wire_types::*;
 
 /// The database did not answer, or refused. The request is undone and the device tries again.
@@ -46,13 +47,23 @@ pub struct NewWelcome<'a> {
     pub tree: &'a [u8],
 }
 
-pub trait Tx {
+pub trait Tx: Nodes<Error = StoreError> {
     fn chain(&mut self, account: AccountId) -> Stored<Vec<SignedStatement>>;
     /// Nobody else changes this chain until the transaction ends.
     fn lock_chain(&mut self, account: AccountId) -> Stored<()>;
     fn append_statement(&mut self, account: AccountId, s: &SignedStatement) -> Stored<()>;
     /// The account that a device speaks for, if it still does.
     fn account_of(&mut self, device: DeviceId) -> Stored<Option<AccountId>>;
+
+    /// Whether the log of accounts has begun. A server put back from a copy begins another.
+    fn log_has_begun(&mut self) -> Stored<bool>;
+    /// The log of accounts. With `to_write` nobody else reads it or writes in it until the transaction ends; without it,
+    /// nobody writes in it meanwhile.
+    fn lock_log(&mut self, to_write: bool) -> Stored<Book>;
+    /// How the log is now, and what its last entry is about, if there is a new one.
+    fn put_log(&mut self, book: &Book, about: Option<&Change>) -> Stored<()>;
+    /// What this account has said and has no entry in the log, in order.
+    fn not_logged(&mut self, account: AccountId) -> Stored<Vec<Change>>;
 
     /// The same bytes twice are one, even if somebody was already given them.
     fn add_key_package(&mut self, device: DeviceId, bytes: &[u8], last_resort: bool) -> Stored<()>;

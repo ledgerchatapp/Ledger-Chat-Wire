@@ -8,6 +8,8 @@ cargo build --release --locked -q -p wire-server --features server
 cargo build --release --locked -q -p wire-sim --features load --bin wire-load --bin wire-attack
 BIN=${CARGO_TARGET_DIR:-target}/release
 WIRE_TOKEN_KEYS=$("$BIN/wire-load" keys); export WIRE_TOKEN_KEYS
+# The log of accounts of the simulator (log_key in crates/wire-sim/src/lib.rs). It is no secret, and no server that anybody uses has it.
+WIRE_LOG_KEY=$(printf '2a%.0s' {1..32}); export WIRE_LOG_KEY
 log=$(mktemp)
 # As in infra/wire/Dockerfile.
 export MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072

@@ -15,6 +15,8 @@ use wire_types::{sign, verify, wire_struct, Blob, GroupId, List, SignedStatement
 pub const KIND_HIDDEN: u16 = 0xFF00;
 pub(crate) const KIND_PROFILE: u16 = 0xFFFD;
 pub(crate) const KIND_SETTINGS: u16 = 0xFFFC;
+/// The last state of the log of accounts that its writer saw.
+pub(crate) const KIND_LOG: u16 = 0xFFFB;
 const DAY_MS: u64 = 86_400_000;
 /// Settings in one message.
 const MANY: usize = 256;

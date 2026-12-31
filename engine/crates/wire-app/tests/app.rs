@@ -159,6 +159,36 @@ fn two_people_and_a_second_device() {
 }
 
 /// A server that cannot cope says «not now». Asked again at once by everybody, it never would.
+/// The app gives the key of the log before the device is in, and everything goes on as always. With a key that is not the one of
+/// the server, nobody is let in and the app is told.
+#[test]
+fn with_the_key_of_the_log_of_accounts() {
+    let ours = hex(&wire_sim::log_key().verifying_key().to_bytes());
+    for (key, good) in [(ours, true), (hex(&[7; 32]), false)] {
+        let mut s = Server { service: Service::with_log(wire_sim::log_key()), ..Server::default() };
+        let (mut a, mut b) = (phone(1, 1), phone(2, 2));
+        for p in [&mut a, &mut b] {
+            p.app.call("trustLog", &json!({ "key": key }), NOW).unwrap();
+            assert!(p.app.call("trustLog", &json!({ "key": "00" }), NOW).is_err());
+        }
+        run(&mut s, &mut [&mut a, &mut b], NOW);
+        let with = hex(&b.app.account().0);
+        let g = a.app.call("openPrivate", &json!({ "account": with }), NOW).unwrap();
+        a.app.call("send", &json!({ "group": g, "text": "hello" }), NOW).unwrap();
+        run(&mut s, &mut [&mut a, &mut b], NOW);
+        run(&mut s, &mut [&mut a, &mut b], NOW);
+        let log = a.app.call("log", &json!({}), NOW).unwrap();
+        let there = b.app.call("messages", &json!({ "group": g }), NOW).map_or(0, |m| m.as_array().map_or(0, Vec::len));
+        assert_eq!((there, log["seen"]["size"] == 2, &log["two"]), (usize::from(good), good, &Value::Null));
+        assert_eq!(a.news.iter().any(|n| n["kind"] == "log"), !good);
+        let why = a.app.call("troubles", &json!({}), NOW).unwrap();
+        assert_eq!(
+            why.as_array().unwrap().iter().any(|t| t["what"] == "the log of accounts is not signed with its key"),
+            !good
+        );
+    }
+}
+
 #[test]
 fn told_not_now_it_waits_and_then_goes_on() {
     let (mut s, mut a, mut b) = (Server::default(), phone(1, 1), phone(2, 2));

@@ -2,6 +2,7 @@
 
 use crate::store::*;
 use std::collections::{BTreeMap, BTreeSet};
+use wire_log::{Book, Change, MapNode, Memory, Missing, Nodes};
 use wire_types::*;
 
 type OneUse = Vec<Vec<u8>>;
@@ -20,6 +21,33 @@ pub struct MemDb {
     people: BTreeSet<(AccountId, GroupId)>,
     welcomes: BTreeMap<(DeviceId, u64), Welcome>,
     welcome_number: u64,
+    book: Option<Book>,
+    pieces: Memory,
+    records: Vec<(Record, Change)>,
+}
+
+impl From<Missing> for StoreError {
+    fn from(_: Missing) -> Self {
+        Self("a piece of the log of accounts is not there".into())
+    }
+}
+impl Nodes for MemDb {
+    type Error = StoreError;
+    fn runs(&mut self, which: &[(u8, u64)]) -> Stored<Vec<Hash>> {
+        Ok(self.pieces.runs(which)?)
+    }
+    fn put_run(&mut self, level: u8, at: u64, hash: Hash) -> Stored<()> {
+        Ok(self.pieces.put_run(level, at, hash)?)
+    }
+    fn node(&mut self, hash: &Hash) -> Stored<MapNode> {
+        Ok(self.pieces.node(hash)?)
+    }
+    fn put_node(&mut self, hash: Hash, node: &MapNode) -> Stored<()> {
+        Ok(self.pieces.put_node(hash, node)?)
+    }
+    fn drop_node(&mut self, hash: &Hash) -> Stored<()> {
+        Ok(self.pieces.drop_node(hash)?)
+    }
 }
 
 impl MemDb {
@@ -30,6 +58,23 @@ impl MemDb {
     /// What the operator does with a database put back from a copy: infra/wire/after-restore.sql.
     pub fn after_restore(&mut self) {
         self.key_packages.values_mut().for_each(|k| k.0.clear());
+        (self.book, self.pieces, self.records) = (None, Memory::default(), Vec::new());
+    }
+    /// The log of accounts, whole, with what each entry is about: what an auditor reads.
+    pub fn records(&self) -> &[(Record, Change)] {
+        &self.records
+    }
+    /// For whoever tries a server that lies: it serves a device that its account has taken out.
+    pub fn let_back_in(&mut self, device: DeviceId) {
+        if let Some(d) = self.devices.get_mut(&device) {
+            d.1 = true;
+        }
+    }
+    /// The same: it forgets the end of what an account has said, and nothing else.
+    pub fn hide_statements(&mut self, account: AccountId, from: usize) {
+        if let Some(c) = self.chains.get_mut(&account) {
+            c.truncate(from);
+        }
     }
     pub fn group_ids(&self) -> Vec<GroupId> {
         self.groups.keys().copied().collect()
@@ -50,6 +95,25 @@ impl Tx for MemDb {
     }
     fn account_of(&mut self, device: DeviceId) -> Stored<Option<AccountId>> {
         Ok(self.devices.get(&device).filter(|d| d.1).map(|d| d.0))
+    }
+    fn log_has_begun(&mut self) -> Stored<bool> {
+        Ok(self.book.is_some())
+    }
+    fn lock_log(&mut self, _: bool) -> Stored<Book> {
+        Ok(self.book.clone().unwrap_or(Book::begin(0)))
+    }
+    fn put_log(&mut self, book: &Book, about: Option<&Change>) -> Stored<()> {
+        if let (Some(c), Some(r)) = (about, &book.last) {
+            self.records.push((r.clone(), *c));
+        }
+        self.book = Some(book.clone());
+        Ok(())
+    }
+    fn not_logged(&mut self, account: AccountId) -> Stored<Vec<Change>> {
+        let chain = self.chains.get(&account).map(Vec::as_slice).unwrap_or_default();
+        let said = chain.iter().map(|s| Change { account, number: s.statement.number, head: s.statement.hash() });
+        let there: BTreeSet<u32> = self.records.iter().filter(|r| r.1.account == account).map(|r| r.1.number).collect();
+        Ok(said.filter(|c| !there.contains(&c.number)).collect())
     }
     fn add_key_package(&mut self, device: DeviceId, bytes: &[u8], last_resort: bool) -> Stored<()> {
         let k = self.key_packages.entry(device).or_default();

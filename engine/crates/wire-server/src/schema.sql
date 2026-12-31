@@ -1,6 +1,14 @@
 -- What the server keeps. No text, no names, no keys that open anything: identifiers, sealed envelopes and their order.
 CREATE TABLE IF NOT EXISTS statement(
   account BYTEA NOT NULL, number INT NOT NULL, bytes BYTEA NOT NULL, PRIMARY KEY(account, number));
+-- The log of accounts (docs/protocol/WIRE_SPEC.md, section 12): how it is, its entries, and the pieces that its proofs are made of.
+-- An era of zero is a log that has not begun: the first time that a server looks at it, it begins with the hour.
+CREATE TABLE IF NOT EXISTS account_log(one BOOLEAN PRIMARY KEY DEFAULT true CHECK(one), era BIGINT NOT NULL, size BIGINT NOT NULL, last BYTEA);
+INSERT INTO account_log VALUES(true, 0, 0, NULL) ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS log_entry(
+  n BIGINT PRIMARY KEY, account BYTEA NOT NULL, number INT NOT NULL, head BYTEA NOT NULL, record BYTEA NOT NULL, UNIQUE(account, number));
+CREATE TABLE IF NOT EXISTS log_run(level SMALLINT NOT NULL, at BIGINT NOT NULL, hash BYTEA NOT NULL, PRIMARY KEY(level, at));
+CREATE TABLE IF NOT EXISTS log_node(hash BYTEA PRIMARY KEY, node BYTEA NOT NULL);
 CREATE TABLE IF NOT EXISTS device(
   id BYTEA PRIMARY KEY, account BYTEA NOT NULL, active BOOLEAN NOT NULL,
   -- The last number given to a welcome for this device. It lives here so that taking the next one locks the row: numbers

@@ -124,6 +124,15 @@ impl<T: Wire> Wire for Option<T> {
     }
 }
 
+impl<T: Wire> Wire for Box<T> {
+    fn write(&self, out: &mut Vec<u8>) {
+        self.as_ref().write(out);
+    }
+    fn read(from: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        T::read(from).map(Self::new)
+    }
+}
+
 /// Bytes, at most `MAX`.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Blob<const MAX: usize>(pub Vec<u8>);

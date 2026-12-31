@@ -21,6 +21,7 @@ name = "door"
 required-features = ["server"]
 
 [dependencies]
+ed25519-dalek.workspace = true
 base64 = { version = "=0.22.1", optional = true }
 fallible-iterator = { version = "=0.2.0", optional = true }
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink"], optional = true }
@@ -35,6 +36,7 @@ serde_json = { version = "=1.0.157", optional = true }
 tokio = { version = "=1.55.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "io-util"], optional = true }
 tokio-postgres-rustls = { version = "=0.14.0", default-features = false, features = ["aws-lc-rs"], optional = true }
 tokio-tungstenite = { version = "=0.30.0", optional = true }
+wire-log.workspace = true
 wire-policy.workspace = true
 wire-types.workspace = true
 

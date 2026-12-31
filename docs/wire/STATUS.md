@@ -1,5 +1,9 @@
 # Motor propio de mensajes: por dónde va
 
+> **Desde el 31 de diciembre de 2026 el motor vive aquí.** Las rutas `lib/…`, `test/wire`, `packages/…` y `docs/plan/…` de este documento son del repositorio Ledger-Chat, donde está la app.
+>
+> **Nuevo:** el registro de cuentas (`engine/crates/wire-log`, `docs/protocol/WIRE_SPEC.md` §12). El servidor lo lleva si tiene `WIRE_LOG_KEY`. El servidor desplegado y la app **no lo tienen todavía**.
+
 Plan: `docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md`. Código: `engine/`. **En la app está detrás de un interruptor apagado** (`NEXT_PUBLIC_WIRE`): hoy nadie lo usa.
 Revisión interna; no sustituye a una externa.
 
@@ -14,7 +18,7 @@ Revisión interna; no sustituye a una externa.
 | F4 y F6 · La app | **Escrita y apagada.** El chat, los grupos y las comunidades funcionan sobre nuestro motor sin cambiar sus pantallas. Dos personas hablan en la app compilada como en producción, con el servidor real. El agente del ordenador también, y cambia de red solo. Falta probarla en móviles | `lib/wire/`, `test/wire/`, `scripts/wire/two-people.mjs`, `packages/ledgerchat-agent/src/wire/` |
 | F5 · Grupos y comunidades | **En curso.** Hechas las comunidades cifradas de hoy. El cambio de cifrado está ensayado con la librería, no en el motor. Faltan entrar con un enlace sin que haya nadie, y «escribiendo» y llamadas con su clave aparte | `test/wire/communities.test.ts`, `engine/crates/wire-spike/tests/library_facts.rs` |
 | F7 · Historial antiguo | **Hecha.** Los grupos y los canales continúan. La copia antigua, que no está cifrada, se borra con un botón en Ajustes › Almacenamiento | `lib/wire/import/`, `scripts/wire/old-history.mjs`, `test/wire/old.test.ts` |
-| F8 · Romperlo | **En curso.** De 22 ataques, 16 aguantan, 3 a medias y 3 sin probar | `docs/wire/ATAQUES.md` |
+| F8 · Romperlo | **En curso.** De 22 ataques, 18 aguantan, 3 a medias y 1 sin probar | `docs/wire/ATAQUES.md` |
 | F9 · Ensayo | **Preparada**, sin crear: la copia de prueba de la app | `docs/wire/COPIA_DE_PRUEBA.md` |
 | F10 y F11 | Sin empezar. La guía del día está en `docs/wire/DIA_DEL_PASO.md`. Los 67 textos de la app que nombran a XMTP ya tienen su pareja y cambian solos con el interruptor (`lib/i18n/network.ts`). Faltan la documentación (118 textos, algunos legales), y unas veinte frases sueltas de la portada y de `/trust` | |
 
