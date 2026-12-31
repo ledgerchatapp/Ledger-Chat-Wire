@@ -164,7 +164,6 @@ impl Engine {
             db::set_meta(db, SEEN, &p.head.to_bytes())?;
             let q = "INSERT OR REPLACE INTO logged VALUES(?1, ?2, ?3, ?4)";
             db.execute(q, params![a.0, era, count, head])?;
-            db.execute("DELETE FROM unsure WHERE account = ?1", [&a.0])?;
             if proof.began_again {
                 db::trouble(db, NOWHERE, 0, "the server began its log of accounts again")?;
                 t.news.push(News::Log);
@@ -188,7 +187,9 @@ impl Engine {
             None => (proof.devices, &p.chain.0),
         };
         self.accounts.proven.insert(a, (devices.active.into_iter().collect(), now_ms));
-        self.chain_of(a, chain)
+        self.chain_of(a, chain)?;
+        // The last thing. If the program dies before, who is out has not been written down yet, and it has to be asked again.
+        self.step(|db, _| Ok(db.execute("DELETE FROM unsure WHERE account = ?1", [&a.0]).map(drop)?))
     }
     /// Whoever came into a group and has not been looked up yet, unless the server has just said something of them that does not
     /// hold.

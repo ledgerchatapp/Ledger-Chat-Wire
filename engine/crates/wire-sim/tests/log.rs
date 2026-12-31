@@ -221,6 +221,64 @@ fn a_device_that_was_taken_out_and_comes_in_by_itself_reads_nothing() {
     }
 }
 
+/// The program dies while it takes the answer that says that the device is out, at each place where it can. When it opens again the
+/// server no longer wants to talk of the log. What it had not finished learning is not taken for learnt.
+#[test]
+fn dying_while_it_learns_who_is_out_lets_nobody_read() {
+    let mut deaths = 0;
+    for at in 1..8 {
+        let mut s = Server::new();
+        let (mut good, mut b) = (device(1, 2, &[], true), device(2, 3, &[], true));
+        s.honest(&mut [&mut good, &mut b]);
+        let g = b.open_dm(good.me().account).unwrap();
+        s.honest(&mut [&mut b, &mut good]);
+        let her = good.me().account;
+        let mut lost = device(1, 1, good.chain(), true);
+        let all = List(lost.chain().to_vec());
+        s.ask(lost.me().device, Request::Register(Register { chain: all }));
+        s.honest(&mut [&mut good]);
+        // It comes in while it still may, and is taken out of the account afterwards. The server says nothing of it.
+        s.serve(&mut lost, &mut |_, a| a);
+        let bye = sign(&account(1), good.goodbye_to(lost.me().device, NOW).unwrap());
+        let chain = List([good.chain(), &[bye]].concat());
+        assert_eq!(s.ask(good.me().device, Request::Register(Register { chain })), Response::Done);
+        s.db.let_back_in(lost.me().device);
+
+        b.send(g, 1, b"nobody else hears this", NOW).unwrap();
+        b.connected();
+        for _ in 0..100 {
+            let Some(r) = b.next_request(NOW).unwrap() else { break };
+            assert!(!matches!(r, Request::Publish(_)) || deaths > 0, "it wrote before it knew");
+            let a = s.ask(b.me().device, r.clone());
+            if matches!(&r, Request::Prove(q) if q.account == her) {
+                let mut left = at;
+                let stop = move || {
+                    left -= 1;
+                    left == 0
+                };
+                b.disk().commit_hook(Some(stop)).unwrap();
+                let died = b.handle(&r, a, NOW).is_err();
+                b.disk().commit_hook(None::<fn() -> bool>).unwrap();
+                deaths += u32::from(died);
+                break;
+            }
+            b.handle(&r, a, NOW).unwrap();
+        }
+        let mut b = Setup::open(b.close(), randomness(77)).unwrap().start().unwrap().unwrap();
+        b.trust_log(key()).unwrap();
+        for _ in 0..3 {
+            s.serve(&mut b, &mut |r, a| match r {
+                Request::Prove(_) => Response::Refused(Refusal::NotFound),
+                _ => a,
+            });
+        }
+        // Either it is out, or nothing has been said in front of it.
+        let went = b.messages(g, None, 9).unwrap()[0].seq.is_some();
+        assert!(!went || !inside(&mut b, g).contains(&lost.me().device), "it died at commit {at}, and then it wrote");
+    }
+    assert!(deaths >= 2, "it only died {deaths} times");
+}
+
 /// It does say which devices there are, and leaves out the end; or it does not want to talk about it.
 #[test]
 fn what_the_log_does_not_prove_lets_nobody_in() {

@@ -39,6 +39,7 @@ Nadie usaba todavía el servidor. Todo está cerrado, con su prueba.
 
 - **Un dispositivo robado y expulsado podía volver a un chat nuevo.** Si el servidor estaba de acuerdo con el ladrón, daba las claves de ese aparato a quien escribía a esa persona por primera vez. La prueba lo consigue sin el registro y no con él (31-dic-2026). Ya estaba escrito como «a medias»; ahora hay una prueba que lo hace.
 - **Al cerrar eso apareció otra puerta.** El mismo aparato podía entrar solo en el chat y recibir lo que se escribiera antes de que nadie mirase el registro. Ahora los mensajes esperan (`a_device_that_was_taken_out_and_comes_in_by_itself_reads_nothing`).
+- **Y si la app se cerraba en mal momento, dejaban de esperar.** Entre apuntar «ya está comprobado» y apuntar quién está fuera había un instante. Ahora lo primero es lo último que se escribe (`dying_while_it_learns_who_is_out_lets_nobody_read`).
 
 - **Sesenta conexiones sin cuenta le hacían gastar 1,3 GB**, y la máquina de Fly tiene 512 MB. Ahora, nada: hasta que alguien dice quién es, solo puede mandar 24 KB.
 - **Una sola persona podía hacer lo mismo** mandando a medias (1,7 GB), sin recoger lo que pedía (351 MB), abriendo 400 conexiones o pidiendo sin parar.
