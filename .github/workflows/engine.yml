@@ -1,0 +1,196 @@
+# The whole engine: rules, attacks and simulations; the same over a real PostgreSQL; and in three browsers.
+# Invented people, no secrets, no server that anybody uses.
+name: Engine
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Each night, longer and with other seeds, and with the new advisories about what it depends on.
+    - cron: '17 2 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The one of engine/rust-toolchain.toml, which wins over this anyway.
+  RUST: '1.97.1'
+  WASM_BINDGEN: '0.2.131'
+  CARGO_TERM_COLOR: never
+
+defaults:
+  run:
+    shell: bash
+    working-directory: engine
+
+jobs:
+  rules:
+    name: Rules, attacks and simulations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: wire
+          POSTGRES_DB: wire
+        ports: ['5432:5432']
+        # The database says a lot, at the end, on top of what the tests say.
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+          --log-opt max-size=1k --log-opt max-file=1
+    env:
+      WIRE_DATABASE_URL: host=127.0.0.1 user=postgres password=wire dbname=wire sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST" --profile minimal -c clippy,rustfmt && rustup default "$RUST"
+      - run: cargo fmt --all --check
+      - run: cargo clippy --release --locked --workspace --all-features --all-targets -- -D warnings
+      - run: node ../scripts/wire/licenses.mjs --check
+      - run: cargo test --release --locked --workspace --all-features
+      # The first seed changes with each run and is written in the summary: with it, the same run is made again.
+      - name: Bad luck, in memory
+        run: |
+          cargo build --release --locked -p wire-sim --bin wire-sim
+          ./target/release/wire-sim ${{ github.run_number }}0000 ${{ github.event_name == 'schedule' && '9000' || '2000' }} 900 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Bad luck, over PostgreSQL
+        run: |
+          cargo build --release --locked -p wire-sim --bin wire-sim --features postgres
+          ./target/release/wire-sim ${{ github.run_number }}0000 200 700 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Two servers, and one of them dies
+        run: ./kill-a-server.sh | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Somebody with bad intentions
+        run: ./attack-the-server.sh | tee -a "$GITHUB_STEP_SUMMARY"
+      # On what the steps before left in the database, with the tools of its version: those of another refuse it.
+      - name: A copy, put back and compared
+        run: |
+          psql "$WIRE_DATABASE_URL" -qc 'CREATE DATABASE wire_copy'
+          docker run --rm --network host -v "$PWD/../infra/wire:/w:ro" -e FROM="$WIRE_DATABASE_URL" \
+            -e INTO='host=127.0.0.1 user=postgres password=wire dbname=wire_copy' postgres:17 bash /w/restore-drill.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+      - name: Dependencies (advisories, licences, where they come from)
+        run: cargo install cargo-deny --version 0.22.3 --locked && cargo deny check
+
+  # The same file that the operator uses.
+  image:
+    name: The image of the server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: docker build -f ../infra/wire/Dockerfile -t wire-server .
+      # Without keys it does not open: it stops and says why.
+      - run: |
+          set +e
+          keys=$(node -e 'import("../scripts/wire/new-key.mjs").then(async (m) => console.log(JSON.stringify((await m.newKey()).open)))')
+          for with in "WIRE_TOKEN_KEYS={\"keys\":[]}"; do
+            said=$(docker run --rm -e WIRE_TOKEN_KEYS="$keys" -e WIRE_DATABASE_URL='postgres://a@b/c?sslmode=disable' -e "$with" wire-server 2>&1); code=$?
+            echo "$code $said"; [ "$code" -ne 0 ] || exit 1
+          done
+          docker image ls wire-server
+      # The authorities that every system knows are in the image: it gets as far as looking for the database, and says so.
+      - run: |
+          docker run --network none -e WIRE_TOKEN_KEYS="$(node -e 'import("../scripts/wire/new-key.mjs").then(async (m) => console.log(JSON.stringify((await m.newKey()).open)))')" -e WIRE_DATABASE_CA=system -e WIRE_DATABASE_URL='postgres://a:b@db.invalid/c' --name waits -d wire-server
+          sleep 3; docker logs waits | tee /dev/stderr | grep 'waiting for the database'; docker rm -f waits
+
+  # Takes the protections away one at a time. If nobody notices, nobody is looking.
+  mutants:
+    name: The simulator sees
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+      - run: python3 mutants.py 400 900 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The program that people would receive, built twice in two computers.
+  wasm:
+    name: For browsers (computer ${{ matrix.computer }})
+    strategy:
+      matrix:
+        computer: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST" --profile minimal -c clippy -t wasm32-unknown-unknown && rustup default "$RUST"
+      - run: cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
+      - run: ../scripts/wire/engine.sh "$RUNNER_TEMP/engine" && sha256sum "$RUNNER_TEMP"/engine/* && gzip -9c "$RUNNER_TEMP/engine/wire_wasm_bg.wasm" | wc -c
+      - run: RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy --release --locked -p wire-wasm --features lab --target wasm32-unknown-unknown -- -D warnings
+      - run: ./browser/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: engine-${{ matrix.computer }}
+          path: ${{ runner.temp }}/engine
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.computer == 1
+        with:
+          name: lab
+          path: engine/browser/pkg
+          retention-days: 7
+
+  same:
+    name: The two computers built the same bytes
+    needs: wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: built
+      - working-directory: .
+        run: diff -r built/engine-1 built/engine-2 && echo 'The same bytes' | tee -a "$GITHUB_STEP_SUMMARY"
+
+  browser:
+    name: In ${{ matrix.browser }}
+    needs: wasm
+    # WebKit on Linux has no private files for a page; on a Mac it has them, as Safari.
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { browser: chromium, image: ubuntu-24.04 }
+          - { browser: firefox, image: ubuntu-24.04 }
+          - { browser: webkit, image: macos-15 }
+    env:
+      BROWSER: ${{ matrix.browser }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: lab
+          path: engine/browser/pkg
+      - run: npm install --prefix browser --no-save --no-audit --no-fund --ignore-scripts playwright@1.57.0 && npx --prefix browser playwright install --with-deps ${{ matrix.browser }}
+      - run: node browser/run.mjs | tee -a "$GITHUB_STEP_SUMMARY"

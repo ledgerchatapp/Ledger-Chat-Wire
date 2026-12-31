@@ -1,0 +1,14 @@
+Ledger Wire
+The message engine, the message server and the message protocol of Ledger Chat.
+
+Licensed under MIT (LICENSE-MIT) or Apache-2.0 (LICENSE-APACHE), at your choice.
+
+The program built from engine/ contains the Rust crates listed in
+engine/licenses.json, with their licences. Four of them, hpke-rs,
+hpke-rs-crypto, hpke-rs-rust-crypto and hpke-rs-libcrux, are under the Mozilla
+Public License 2.0 and are used unchanged: their source is at
+https://github.com/celabshq/libcrux. It also contains SQLite (public domain) and
+SQLite3 Multiple Ciphers (MIT), both through the crate sqlite-wasm-rs.
+
+Ledger Chat is not affiliated with, endorsed by or audited by XMTP Labs, the
+authors of OpenMLS, or Ledger SAS.
