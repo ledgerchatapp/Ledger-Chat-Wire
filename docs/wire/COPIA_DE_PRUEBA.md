@@ -57,7 +57,7 @@ Esas dos personas son un programa, y la comprobación de presencia está para qu
 1. Entrar. La app pide una firma más: «Let this device read and send my messages».
 2. Escribirse. Fotos, una nota de voz, una respuesta, una reacción.
 3. Un grupo, y una comunidad privada con un canal.
-4. Una llamada de voz y otra de vídeo.
+4. Una llamada de voz y otra de vídeo. **Antes,** en el relay (Railway, `RELAY_ALLOWED_ORIGINS`), añade la dirección de la copia detrás de `https://ledgerchat.org`, con una coma, y quítala al acabar. Sin eso el relay no la deja entrar y la app dice «Calling is reconnecting».
 5. Poner el modo avión, escribir, quitarlo: el mensaje sale solo y una vez.
 6. Cerrar la app a la fuerza y abrirla: está todo, sin firmar otra vez.
 7. Bloquear a la otra persona y desbloquearla.
