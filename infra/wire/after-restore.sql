@@ -8,7 +8,14 @@ UPDATE key_package SET bytes = NULL WHERE NOT last_resort;
 -- The log of accounts begins again. Whoever saw entries that the copy does not have would take the old one, going on from
 -- there, for a second history, and rightly so. With a new beginning every device sees that the server was put back, says so
 -- once, and tells again what the copy lost.
-DELETE FROM log_entry;
-DELETE FROM log_run;
-DELETE FROM log_node;
-UPDATE account_log SET era = 0, size = 0, last = NULL;
+-- A copy of a server from before there was a log has none of this, and is good too.
+DO $$
+BEGIN
+  IF to_regclass('account_log') IS NOT NULL THEN
+    DELETE FROM log_entry;
+    DELETE FROM log_run;
+    DELETE FROM log_node;
+    UPDATE account_log SET era = 0, size = 0, last = NULL;
+  END IF;
+END
+$$;

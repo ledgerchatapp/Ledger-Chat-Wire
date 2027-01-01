@@ -80,6 +80,11 @@ jobs:
           docker run --rm --network host -v "$PWD/../infra/wire:/w:ro" -e FROM="$WIRE_DATABASE_URL" \
             -e INTO='host=127.0.0.1 user=postgres password=wire dbname=wire_copy' postgres:17 bash /w/restore-drill.sh | tee -a "$GITHUB_STEP_SUMMARY"
           psql "${WIRE_DATABASE_URL/dbname=wire/dbname=wire_copy}" -v ON_ERROR_STOP=1 -qf ../infra/wire/after-restore.sql
+          # And the copy of a server from before there was a log of accounts.
+          psql "$WIRE_DATABASE_URL" -qc 'CREATE DATABASE wire_before'
+          before="${WIRE_DATABASE_URL/dbname=wire/dbname=wire_before}"
+          psql "$before" -v ON_ERROR_STOP=1 -qf crates/wire-server/src/schema.sql -c 'DROP TABLE account_log, log_entry, log_run, log_node'
+          psql "$before" -v ON_ERROR_STOP=1 -qf ../infra/wire/after-restore.sql
 
   alone:
     name: Without anybody else

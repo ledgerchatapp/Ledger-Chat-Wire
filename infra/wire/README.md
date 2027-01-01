@@ -20,10 +20,10 @@ In the web app: `WIRE_JWT_PRIVATE_JWK`, secret, the content of `private.jwk.json
 
 ## First time, and every new version: for the operator
 
-Nobody does this without the operator: it costs money and it is their account. From the repository, with Node.js 22, `fly` and its session open (`fly auth login`):
+Nobody does this without the operator: it costs money and it is their account. The order is in Ledger-Chat ([`scripts/wire/deploy.mjs`](https://github.com/ledgerchatapp/Ledger-Chat/blob/main/scripts/wire/deploy.mjs)), because it also makes the key that the app signs with. It puts the version of this repository that Ledger-Chat has chosen (`scripts/wire/source.txt`), and no other. From Ledger-Chat, with git, Node.js 22, `fly` and its session open (`fly auth login`):
 
 ```sh
-node scripts/wire/deploy.mjs           # makes what is missing and puts the version of this repository
+node scripts/wire/deploy.mjs           # makes what is missing and puts the chosen version
 node scripts/wire/deploy.mjs --check   # changes nothing: what there is, and whether the server answers
 node scripts/wire/deploy.mjs --test-copy https://…   # the same, and a test copy of the app can connect (docs/wire/COPIA_DE_PRUEBA.md)
 ```

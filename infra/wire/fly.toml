@@ -1,6 +1,6 @@
 # Our own message server on fly.io. It is NOT the fly.toml of the root, which is the XMTP backend (plan B until 15 January).
 # Always from the root of the repository, and always by hand:
-#   node scripts/wire/deploy.mjs
+#   node scripts/wire/deploy.mjs      (in Ledger-Chat)
 app = "ledgerchat-wire"
 primary_region = "fra"
 kill_signal = "SIGTERM"

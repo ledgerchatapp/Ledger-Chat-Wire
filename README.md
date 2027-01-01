@@ -45,14 +45,16 @@ export WIRE_DATABASE_URL="host=127.0.0.1 user=postgres password=wire dbname=wire
 
 Of the 22 attacks in [`docs/wire/ATAQUES.md`](docs/wire/ATAQUES.md) (in Spanish):
 
-- **Half:** the server can keep back everything after a point, and it looks like silence (W7). Times and sizes say something (W19). Made-up control messages were tried in the engine and not in the app (W16).
-- **Not tried here:** a payment proof of somebody else (W17), which lives in the app.
+- **Half:** the server can keep back everything after a point, and it looks like silence (W7). Times and sizes say something (W19).
+- **Tried in the app, and not here:** a payment proof of somebody else (W17).
 - **Not measured:** a real phone, a power cut and a full disk.
 
 The app does not use the log of accounts yet: it has to bring its public key (`trustLog`). [`docs/DEPENDENCIAS.md`](docs/DEPENDENCIAS.md) says who we still depend on.
 
 ## Where it comes from
 
-This repository was taken out of `engine/`, `infra/wire/` and their documents in Ledger-Chat on 31 December 2026, with their history. Paths such as `lib/wire` or `docs/plan` in comments are of that repository.
+This repository was taken out of `engine/`, `infra/wire/` and their documents in Ledger-Chat on 31 December 2026, with their history. Paths such as `lib/wire`, `docs/plan` or `docs/wire/STATUS.md` in comments are of that repository.
+
+Ledger-Chat uses one commit of this repository, written in its `scripts/wire/source.txt`. What is about the app stays there: [where it stands](https://github.com/ledgerchatapp/Ledger-Chat/blob/main/docs/wire/STATUS.md), [the day of the switch](https://github.com/ledgerchatapp/Ledger-Chat/blob/main/docs/wire/DIA_DEL_PASO.md), [the test copy](https://github.com/ledgerchatapp/Ledger-Chat/blob/main/docs/wire/COPIA_DE_PRUEBA.md) and the order that deploys.
 
 Licence: MIT or Apache-2.0, at your choice. Found something? [`SECURITY.md`](SECURITY.md).
