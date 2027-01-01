@@ -11,8 +11,6 @@ WIRE_TOKEN_KEYS=$("$BIN/wire-load" keys); export WIRE_TOKEN_KEYS
 # The log of accounts of the simulator (log_key in crates/wire-sim/src/lib.rs). It is no secret, and no server that anybody uses has it.
 WIRE_LOG_KEY=$(printf '2a%.0s' {1..32}); export WIRE_LOG_KEY
 log=$(mktemp)
-# As in infra/wire/Dockerfile.
-export MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072
 WIRE_LISTEN=127.0.0.1:18083 WIRE_INSIDE=127.0.0.1:19083 WIRE_WORKERS=6 "$BIN/wire-server" > "$log" 2>&1 & server=$!
 trap 'kill -9 $server 2>/dev/null || true' EXIT
 for _ in $(seq 50); do grep -q ready "$log" && break; sleep 0.2; done

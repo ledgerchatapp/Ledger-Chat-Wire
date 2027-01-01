@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Two servers on one PostgreSQL, real devices on both, and in the middle one of the servers is killed without warning.
+# Two servers on one PostgreSQL, real devices on both, and in the middle one of the servers is killed without warning. With TERM, it is
+# asked to close, as each new version does with the one before.
 # Every message that was taken has to be on both sides, once and in the same order.
 #
-#   WIRE_DATABASE_URL="host=127.0.0.1 user=postgres password=wire dbname=wire sslmode=disable" ./kill-a-server.sh [pairs] [messages] [ms]
+#   WIRE_DATABASE_URL="host=127.0.0.1 user=postgres password=wire dbname=wire sslmode=disable" ./kill-a-server.sh [pairs] [messages] [ms] [KILL|TERM]
 set -euo pipefail
 cd "$(dirname "$0")"
-PAIRS=${1:-40}; MESSAGES=${2:-60}; EVERY=${3:-250}
+PAIRS=${1:-40}; MESSAGES=${2:-60}; EVERY=${3:-250}; HOW=${4:-KILL}
 cargo build --release --locked -q -p wire-server --features server
 cargo build --release --locked -q -p wire-sim --features load --bin wire-load
 BIN=${CARGO_TARGET_DIR:-target}/release
@@ -20,6 +21,9 @@ for _ in $(seq 50); do grep -q ready /tmp/wire-1.log && grep -q ready /tmp/wire-
 # When everybody is in their chat, writing.
 for _ in $(seq 600); do grep -q 'devices in their chats' /tmp/wire-load.log && break; kill -0 $load 2>/dev/null || break; sleep 0.2; done
 sleep 4
-kill -9 $one && echo "one server killed while $((PAIRS * 2)) devices were writing"
+kill -s "$HOW" $one && echo "one server told $HOW while $((PAIRS * 2)) devices were writing"
+# Railway gives ten seconds (railway.toml).
+for _ in $(seq 100); do kill -0 $one 2>/dev/null || break; sleep 0.1; done
+if kill -0 $one 2>/dev/null; then echo "ten seconds later it is still there"; exit 1; fi
 wait $load || { tail -5 /tmp/wire-load.log /tmp/wire-2.log; exit 1; }
 tail -1 /tmp/wire-load.log

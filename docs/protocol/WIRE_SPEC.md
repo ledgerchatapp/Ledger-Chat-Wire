@@ -154,7 +154,7 @@ To whoever is not in it, a private chat **does not exist**: its name can be work
 
 - Which devices and accounts share a group, and since when.
 - When each device writes, and which of the seven sizes.
-- The network address of whoever is connected.
+- The network address of whoever is connected. The server does not write it down. The company whose machines it runs on does: Railway keeps a line for each connection, with its address and its hour, for thirty days (seen on 1 January 2027).
 - The rules of each channel. Not its name: that travels sealed.
 
 It does not know what is written. It cannot add a device, because it cannot sign for an account. It can refuse to serve, delay, or leave somebody out. If it leaves out one message, the reader sees that a number is missing when the next one of the same device arrives; if it leaves out everything after a point, nobody can tell it from silence.
