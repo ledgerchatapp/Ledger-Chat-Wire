@@ -10,6 +10,8 @@ cargo build --release --locked -q -p wire-server --features server
 cargo build --release --locked -q -p wire-sim --features load --bin wire-load
 BIN=${CARGO_TARGET_DIR:-target}/release
 WIRE_TOKEN_KEYS=$("$BIN/wire-load" keys); export WIRE_TOKEN_KEYS
+# The log of accounts of the simulator (log_key in crates/wire-sim/src/lib.rs). It is no secret, and no server that anybody uses has it.
+WIRE_LOG_KEY=$(printf '2a%.0s' {1..32}); export WIRE_LOG_KEY
 WIRE_LISTEN=127.0.0.1:18081 WIRE_INSIDE=127.0.0.1:19081 "$BIN/wire-server" > /tmp/wire-1.log & one=$!
 WIRE_LISTEN=127.0.0.1:18082 WIRE_INSIDE=127.0.0.1:19082 "$BIN/wire-server" > /tmp/wire-2.log & two=$!
 trap 'kill -9 $one $two 2>/dev/null || true' EXIT

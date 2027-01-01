@@ -4,3 +4,11 @@
 -- let in with it cannot open its welcome. Without them, the reserve one of each device is used, which is always good, and
 -- the devices send new ones as they come back.
 UPDATE key_package SET bytes = NULL WHERE NOT last_resort;
+
+-- The log of accounts begins again. Whoever saw entries that the copy does not have would take the old one, going on from
+-- there, for a second history, and rightly so. With a new beginning every device sees that the server was put back, says so
+-- once, and tells again what the copy lost.
+DELETE FROM log_entry;
+DELETE FROM log_run;
+DELETE FROM log_node;
+UPDATE account_log SET era = 0, size = 0, last = NULL;

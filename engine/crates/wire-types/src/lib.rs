@@ -6,9 +6,11 @@ mod codec;
 mod identity;
 mod join;
 mod link;
+mod log;
 
 pub use api::*;
 pub use codec::{Blob, DecodeError, List, Reader, Wire};
 pub use identity::*;
 pub use join::*;
 pub use link::*;
+pub use log::*;

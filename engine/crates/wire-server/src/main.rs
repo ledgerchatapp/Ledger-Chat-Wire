@@ -2,6 +2,7 @@
 
 mod limits;
 
+use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use limits::{Counted, People, Person};
 use rand_core::{OsRng, TryRngCore};
@@ -47,6 +48,17 @@ fn now_ms() -> u64 {
 /// A line for whoever looks after the server. Never an account, a group, an address or a token.
 fn log(what: &str) {
     println!("{{\"at\":{},\"what\":{what:?}}}", now_ms());
+}
+
+/// Thirty-two bytes in hexadecimal, as scripts/wire/new-log-key.mjs writes them. Anything else stops the server: with half a
+/// key there would be a log that nobody can check.
+fn log_key(text: &str) -> Result<SigningKey, Fault> {
+    let digits = (0..64).step_by(2).map(|i| text.get(i..i + 2).and_then(|d| u8::from_str_radix(d, 16).ok()));
+    let bytes: Option<Vec<u8>> = digits.collect();
+    let bytes = bytes
+        .filter(|_| text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|b| <[u8; 32]>::try_from(b).ok());
+    Ok(SigningKey::from_bytes(&bytes.ok_or("WIRE_LOG_KEY has to be 64 hexadecimal digits")?))
 }
 
 #[derive(Default)]
@@ -100,6 +112,7 @@ impl Hub {
 
 struct Shared {
     gate: Gate,
+    log: Option<SigningKey>,
     name: String,
     origins: Vec<String>,
     jobs: std_mpsc::SyncSender<Job>,
@@ -110,7 +123,7 @@ struct Shared {
 
 /// One connection to the database, one request at a time, each in its own transaction.
 fn work(db: &pg::Database, jobs: &Mutex<std_mpsc::Receiver<Job>>, shared: &Shared) {
-    let service = Service::default();
+    let service = shared.log.clone().map_or_else(Service::default, Service::with_log);
     let mut client = None;
     loop {
         let next = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();
@@ -396,6 +409,12 @@ async fn main() -> Result<(), Fault> {
         .split(',')
         .map(str::to_owned)
         .collect();
+    let accounts = std::env::var("WIRE_LOG_KEY").ok().filter(|k| !k.is_empty()).map(|k| log_key(&k)).transpose()?;
+    match &accounts {
+        // Whoever builds the app writes this in it. It is not a secret.
+        Some(k) => log(&format!("the log of accounts is signed with {}", hex(&k.verifying_key().to_bytes()))),
+        None => log("there is no log of accounts: WIRE_LOG_KEY is not set"),
+    }
     let workers: usize = env("WIRE_WORKERS", Some("8"))?.parse()?;
     let keep: u64 = env("WIRE_KEEP_DAYS", Some("90"))?.parse()?;
 
@@ -403,6 +422,7 @@ async fn main() -> Result<(), Fault> {
     let queue = Arc::new(Mutex::new(queue));
     let shared = Arc::new(Shared {
         gate,
+        log: accounts,
         name,
         origins,
         jobs,
@@ -462,6 +482,15 @@ async fn main() -> Result<(), Fault> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_a_key_is_no_key() {
+        assert!(log_key(&"0a".repeat(32)).is_ok());
+        for bad in ["", "0a", &"0a".repeat(31), &"0a".repeat(33), &"zz".repeat(32), &"é".repeat(32), &"+1".repeat(32)]
+        {
+            assert!(log_key(bad).is_err(), "{bad}");
+        }
+    }
 
     /// With sixty in each one, a group of more than fifty devices could not write: the database refused it all.
     #[test]

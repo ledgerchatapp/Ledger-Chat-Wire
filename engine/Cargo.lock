@@ -3306,7 +3306,17 @@ dependencies = [
  "openmls_traits",
  "rusqlite",
  "serde",
+ "wire-log",
  "wire-policy",
+ "wire-types",
+]
+
+[[package]]
+name = "wire-log"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "k256",
  "wire-types",
 ]
 
@@ -3327,6 +3337,7 @@ name = "wire-server"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "ed25519-dalek",
  "fallible-iterator 0.2.0",
  "futures-util",
  "openmls",
@@ -3340,6 +3351,7 @@ dependencies = [
  "tokio",
  "tokio-postgres-rustls",
  "tokio-tungstenite",
+ "wire-log",
  "wire-policy",
  "wire-types",
 ]
@@ -3362,6 +3374,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "wire-core",
+ "wire-log",
  "wire-policy",
  "wire-server",
  "wire-types",

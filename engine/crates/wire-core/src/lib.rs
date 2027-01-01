@@ -9,6 +9,7 @@ mod db;
 mod engine;
 mod extra;
 mod group;
+mod log;
 mod old;
 
 pub use content::{Content, KIND_LEAVE, MAX_BODY};

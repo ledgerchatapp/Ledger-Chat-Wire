@@ -91,6 +91,7 @@ impl App {
                 self.say_what_to_sign(now);
                 return Ok(Value::Null);
             }
+            "trustLog" => return self.trust_log(bytes(at(a, "key"))?).map(|()| Value::Null),
             "goodbyeText" | "goodbye" => return self.goodbye(name == "goodbye", a, now),
             "verify" => {
                 let signature: [u8; 64] = bytes(at(a, "signature"))?;
@@ -250,6 +251,12 @@ impl App {
             "renew" => {
                 e.renew(now).map_err(text)?;
                 Value::Null
+            }
+            // How far this device has seen the log of accounts, and the two states of it that cannot both be true, if it found them.
+            "log" => {
+                let head = |h: &Head| json!({ "era": h.era, "size": h.size, "root": hex(&h.root), "at": h.at, "signature": hex(&h.signature) });
+                let two = e.two_logs().map_err(text)?.map(|(a, b)| json!([head(&a), head(&b)]));
+                json!({ "seen": e.log_seen().map(head), "two": two })
             }
             "troubles" => {
                 let all = e.troubles().map_err(text)?;

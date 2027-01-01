@@ -214,7 +214,12 @@ async fn main() {
                 Setup::open(Connection::open_in_memory().unwrap(), randomness(salt.wrapping_mul(31) + i as u64))
                     .unwrap();
             let st = setup.statement(address_of(key.verifying_key()), &[], now()).unwrap();
-            setup.admit(&[sign(&key, st)]).unwrap()
+            let mut e = setup.admit(&[sign(&key, st)]).unwrap();
+            // The server that is tried has the log of the simulator.
+            if std::env::var_os("WIRE_LOG_KEY").is_some() {
+                e.trust_log(wire_sim::log_key().verifying_key().to_bytes()).unwrap();
+            }
+            e
         })
         .collect();
     let people: Vec<AccountId> = engines.iter().map(|e| e.me().account).collect();

@@ -11,10 +11,12 @@ pub mod mem;
 pub mod pg;
 pub mod store;
 
+use ed25519_dalek::SigningKey;
 use openmls::prelude::{tls_codec::DeserializeBytes, tls_codec::Serialize, *};
 use openmls_memory_storage::MemoryStorage;
 use openmls_rust_crypto::RustCrypto;
 use store::{GroupRow, NewWelcome, Seat, StoreError, Tx};
+use wire_log::Book;
 use wire_policy::{check_commit, check_group, member, Change, CommitView, GroupPolicy, Kind, Member, SUITE};
 use wire_types::{Commit, GroupId, KeyPackages, *};
 
@@ -47,6 +49,8 @@ fn malformed<E>(_: E) -> Refusal {
 #[derive(Default)]
 pub struct Service {
     crypto: RustCrypto,
+    /// What the log of accounts is signed with. Without it there is no log, and whoever asks is told so.
+    log: Option<SigningKey>,
 }
 
 /// A group rebuilt from what the server hands to whoever joins: one single copy of the truth, checked every time.
@@ -57,6 +61,11 @@ struct Standing {
 }
 
 impl Service {
+    /// The same, with a log of accounts.
+    pub fn with_log(key: SigningKey) -> Self {
+        Self { log: Some(key), ..Self::default() }
+    }
+
     /// One request. On `Err` the caller undoes the transaction; a refusal changes nothing either.
     pub fn handle(
         &self,
@@ -82,7 +91,7 @@ impl Service {
         notices: &mut Vec<Notice>,
     ) -> Done<Response> {
         if let Request::Register(r) = r {
-            return self.register(tx, device, &r.chain.0, notices);
+            return self.register(tx, device, &r.chain.0, now_ms, notices);
         }
         if let Request::GetChain(whose) = r {
             // Also for a device that is not in its account yet: it has to know what the account has said to go on from
@@ -92,12 +101,22 @@ impl Service {
         if let Request::AppendStatement(s) = r {
             // Its account signed it, and that is enough: a device that is not in yet makes room for itself like this, and
             // anybody can tell a server that lost it.
-            return self.append(tx, &s, notices);
+            return self.append(tx, &s, now_ms, notices);
+        }
+        if let Request::Prove(q) = r {
+            return self.prove(tx, &q, now_ms); // for whoever can ask for a chain
         }
         let account = tx.account_of(device)?.ok_or(Refusal::NotAllowed)?;
         let me = Member { account, device };
         Ok(match r {
-            Request::Register(_) | Request::GetChain(_) | Request::AppendStatement(_) => Response::Done,
+            Request::Register(_) | Request::GetChain(_) | Request::AppendStatement(_) | Request::Prove(_) => {
+                Response::Done
+            }
+            Request::LogPath(s) => {
+                self.log.as_ref().ok_or(Refusal::NotFound)?;
+                let book = tx.lock_log(false)?;
+                Response::LogPath(List(book.between(tx, &s)?.ok_or(Refusal::NotFound)?))
+            }
             Request::AddKeyPackages(k) => self.add_key_packages(tx, me, &k, now_ms)?,
             Request::ClaimKeyPackages(whose) => {
                 let mut out = Vec::new();
@@ -157,7 +176,39 @@ impl Service {
         })
     }
 
-    fn append(&self, tx: &mut dyn Tx, s: &SignedStatement, notices: &mut Vec<Notice>) -> Done<Response> {
+    /// Writes in the log what an account has said and is not in it. It is done together with keeping a statement, and before
+    /// answering about an account from which something is missing: from before there was a log, or from a copy.
+    fn write_down(&self, tx: &mut dyn Tx, account: AccountId, now_ms: u64) -> Done<Book> {
+        let mut book = tx.lock_log(true)?;
+        if book.era == 0 {
+            book = Book::begin(now_ms);
+            tx.put_log(&book, None)?;
+        }
+        for c in tx.not_logged(account)? {
+            book.write(tx, &c)?;
+            tx.put_log(&book, Some(&c))?;
+        }
+        Ok(book)
+    }
+    /// The chain of an account as everybody is given it, or nothing. If the log and the chain are not the same, that is told as
+    /// it is: whoever asks will see that they are not.
+    fn prove(&self, tx: &mut dyn Tx, q: &Question, now_ms: u64) -> Done<Response> {
+        let key = self.log.as_ref().ok_or(Refusal::NotFound)?;
+        // Looked at before having the log, so that it is only taken to write when there is something to write.
+        let book = if tx.log_has_begun()? && tx.not_logged(q.account)?.is_empty() {
+            tx.lock_log(false)?
+        } else {
+            self.write_down(tx, q.account, now_ms)?
+        };
+        let chain = tx.chain(q.account)?;
+        if !tx.not_logged(q.account)?.is_empty() {
+            return Err(Refusal::Busy.into()); // somebody said something at this very moment
+        }
+        let page = book.page(tx, key, q.account, q.seen.as_ref(), now_ms)?;
+        Ok(Response::Proven(Box::new(page.with(List(chain)))))
+    }
+
+    fn append(&self, tx: &mut dyn Tx, s: &SignedStatement, now_ms: u64, notices: &mut Vec<Notice>) -> Done<Response> {
         let account = s.account();
         tx.lock_chain(account)?;
         let chain = tx.chain(account)?;
@@ -167,6 +218,9 @@ impl Service {
                 return Err(Refusal::NotAllowed.into());
             }
             self.said(tx, s, notices)?;
+            if self.log.is_some() {
+                self.write_down(tx, account, now_ms)?;
+            }
         }
         Ok(Response::Done)
     }
@@ -195,6 +249,7 @@ impl Service {
         tx: &mut dyn Tx,
         device: DeviceId,
         chain: &[SignedStatement],
+        now_ms: u64,
         notices: &mut Vec<Notice>,
     ) -> Done<Response> {
         let account = chain.first().ok_or(Refusal::Malformed)?.account();
@@ -217,6 +272,9 @@ impl Service {
         }
         for s in new {
             self.said(tx, s, notices)?;
+        }
+        if self.log.is_some() && !new.is_empty() {
+            self.write_down(tx, account, now_ms)?;
         }
         Ok(Response::Done)
     }

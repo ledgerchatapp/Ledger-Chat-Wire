@@ -11,6 +11,7 @@
 | `WIRE_DATABASE_URL` | yes | PostgreSQL 16 or later, by its **direct** address: through a pooler the notices between machines are lost, and the server refuses one that starts by `pgbouncer.` |
 | `WIRE_DATABASE_CA` | no | `system`, for a certificate that every system knows, or the certificate of the authority that signed it. With it the connection is always encrypted, whatever the address says. Without it the server only starts if the address says `sslmode=disable` |
 | `WIRE_TOKEN_KEYS` | no | The public keys of the web app: the content of `public.jwks.json`. Without one there is no server |
+| `WIRE_LOG_KEY` | yes | What the log of accounts is signed with ([`WIRE_SPEC.md`](../../docs/protocol/WIRE_SPEC.md), section 12). Without it there is no log, and all goes on as before |
 | `WIRE_ISSUER`, `WIRE_ORIGINS`, `WIRE_NAME` | no | Who signs the tokens, which pages may connect, and the name that devices sign with. In `fly.toml` |
 | `WIRE_KEEP_DAYS` | no | Days that an envelope is kept. 90 |
 | `WIRE_WORKERS` | no | Connections to the database on each machine, and one more that listens. 8 if nobody says it; 6 in `fly.toml` |
@@ -49,6 +50,25 @@ The counters are on port 9464, inside: `wire_connected_devices`, `wire_requests_
 
 If the old one was **stolen**, start by step 4. People stay out until step 3 ends, a few minutes.
 
+## The log of accounts
+
+In this order. The other way round, devices let nobody new in.
+
+1. On your computer: `node scripts/wire/new-log-key.mjs ../wire-log-key`. Two files: one secret, one for the app.
+2. The server: `fly secrets import -a ledgerchat-wire`, and write `WIRE_LOG_KEY=` with the content of `log.private.hex`. When it starts it says `the log of accounts is signed with …`: it has to be what is in `log.public.hex`. Delete the secret file.
+3. The app brings the public key and calls `trustLog` with it each time that it opens the engine. **Not done yet in Ledger-Chat.**
+
+People who were already here are written in the log the first time that somebody asks for them. To go back, the app stops calling `trustLog`; the server can keep the key.
+
+**It is not a password that is changed now and then.** With another key every device forgets what it had seen.
+
+To read it whole and see that nothing was put back and forth (it says which accounts there are: treat it as the database):
+
+```sh
+psql "$WIRE_DATABASE_URL" -XAtF ' ' -c "SELECT encode(account, 'hex'), number, encode(head, 'hex'), encode(record, 'hex') FROM log_entry ORDER BY n" \
+  | cargo run --release --manifest-path engine/Cargo.toml -p wire-log --bin wire-audit
+```
+
 ## Backup
 
 Before each change of version, and the drill once a month:
@@ -67,6 +87,7 @@ Always the newest there is: up to the last instant, if the database can do it. T
 2. Put the copy back in a new database, run `psql "$NEW" -f infra/wire/after-restore.sql`, and check it: `psql "$NEW" -c 'SELECT count(*), max(accepted_at) FROM entry'`.
 3. Point `WIRE_DATABASE_URL` to it, and `fly scale count 2`.
 4. In the next minutes there will be more changes of groups than usual: each device that had lost one comes in again.
+5. The script of step 2 also makes the log of accounts begin again, and each device says so once. **Tell people that it was you.** A log that begins again and nobody knows why is somebody rewriting it.
 
 ## Going back
 

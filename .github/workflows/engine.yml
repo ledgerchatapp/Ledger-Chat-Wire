@@ -1,4 +1,4 @@
-# The whole engine: rules, attacks and simulations; the same over a real PostgreSQL; and in three browsers.
+# The whole engine: rules, attacks and simulations; the same over a real PostgreSQL; without network; and in three browsers.
 # Invented people, no secrets, no server that anybody uses.
 name: Engine
 
@@ -69,22 +69,28 @@ jobs:
         run: ./kill-a-server.sh | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Somebody with bad intentions
         run: ./attack-the-server.sh | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Somebody reads the whole log of accounts
+        run: |
+          psql "$WIRE_DATABASE_URL" -XAtF ' ' -c "SELECT encode(account, 'hex'), number, encode(head, 'hex'), encode(record, 'hex') FROM log_entry ORDER BY n" \
+            | cargo run -q --release --locked -p wire-log --bin wire-audit | tee -a "$GITHUB_STEP_SUMMARY"
       # On what the steps before left in the database, with the tools of its version: those of another refuse it.
       - name: A copy, put back and compared
         run: |
           psql "$WIRE_DATABASE_URL" -qc 'CREATE DATABASE wire_copy'
           docker run --rm --network host -v "$PWD/../infra/wire:/w:ro" -e FROM="$WIRE_DATABASE_URL" \
             -e INTO='host=127.0.0.1 user=postgres password=wire dbname=wire_copy' postgres:17 bash /w/restore-drill.sh | tee -a "$GITHUB_STEP_SUMMARY"
+          psql "${WIRE_DATABASE_URL/dbname=wire/dbname=wire_copy}" -v ON_ERROR_STOP=1 -qf ../infra/wire/after-restore.sql
 
-  dependencies:
-    name: Dependencies
-    runs-on: ubuntu-24.04
+  alone:
+    name: Without anybody else
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+      - run: ./on-our-own.sh | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Dependencies (advisories, licences, where they come from)
         run: cargo install cargo-deny --version 0.22.3 --locked && cargo deny check
 
@@ -98,11 +104,11 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build -f ../infra/wire/Dockerfile -t wire-server .
-      # Without keys it does not open: it stops and says why.
+      # Without a database, without keys or with half a key, it does not open: it stops and says why.
       - run: |
           set +e
           keys=$(node -e 'import("../scripts/wire/new-key.mjs").then(async (m) => console.log(JSON.stringify((await m.newKey()).open)))')
-          for with in "WIRE_TOKEN_KEYS={\"keys\":[]}"; do
+          for with in "WIRE_TOKEN_KEYS={\"keys\":[]}" "WIRE_LOG_KEY=abc"; do
             said=$(docker run --rm -e WIRE_TOKEN_KEYS="$keys" -e WIRE_DATABASE_URL='postgres://a@b/c?sslmode=disable' -e "$with" wire-server 2>&1); code=$?
             echo "$code $said"; [ "$code" -ne 0 ] || exit 1
           done

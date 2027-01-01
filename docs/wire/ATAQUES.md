@@ -1,14 +1,16 @@
 # Lo que se ha intentado contra nuestro motor
 
-Son los 22 ataques de la parte 9 de `docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md`. Cada fila dice qué prueba lo intenta. Es una revisión nuestra: no sustituye a la de alguien de fuera. Al 28 de diciembre de 2026.
+Son los 22 ataques de la parte 9 de `docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md`, en el repositorio Ledger-Chat. Cada fila dice qué prueba lo intenta. Es una revisión nuestra: no sustituye a la de alguien de fuera. Al 31 de diciembre de 2026.
 
-**De un vistazo:** 16 intentados y sin abrir, 3 a medias y 3 sin probar con este motor. Con estos seis, y sin móviles de verdad, la puerta del 15 de enero **no está cumplida**.
+**De un vistazo:** 18 intentados y sin abrir, 3 a medias y 1 sin probar. Con estos cuatro, y sin móviles de verdad, la puerta del 15 de enero **no está cumplida**.
+
+**El W3 aguanta en el motor, y la app aún no lo usa.** Tiene que llevar la llave pública del registro de cuentas (`trustLog`). Hasta entonces, para la gente seguiría a medias.
 
 | # | Ataque | Estado | Dónde se prueba |
 |---|---|---|---|
 | W1 | El servidor mete un dispositivo suyo en un chat | Aguanta | `a_stranger_let_in_by_the_server_stops_everybody` |
 | W2 | El servidor da una clave falsa de un contacto | Aguanta | `a_device_nobody_vouches_for_does_not_come_in` |
-| W3 | El servidor enseña dispositivos distintos a cada persona | **A medias.** No puede inventarlos, pero sí callar una baja. El registro público que lo descubriría está decidido y sin hacer (`WIRE_SPEC.md` §12) | |
+| W3 | El servidor enseña dispositivos distintos a cada persona | Aguanta con el registro de cuentas. No se deja entrar ni se escribe a nadie sin su prueba, y dos personas que se escriben descubren dos registros. Dos que no tienen a nadie en común, no (`WIRE_SPEC.md` §12) | `tests/log.rs`, `wire-log/tests/log.rs`, `a_device_that_was_taken_out_is_not_let_in_although_the_server_offers_it` |
 | W4 | Dos cambios a la vez | Aguanta | El simulador, ley 5, y `two_new_devices_at_once` |
 | W5 | Un cambio mal hecho | Aguanta. Quien no puede seguirlo vuelve a entrar solo | `a_broken_change_is_overcome`, `one_person_gives_hard_work` |
 | W6 | Mandar sin permiso | Aguanta | `the_rules_change_only_by_who_may`, `an_admin_invites_and_a_member_does_not` |
@@ -21,19 +23,23 @@ Son los 22 ataques de la parte 9 de `docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md
 | W13 | Copiar los ficheros del navegador | Aguanta. Quien se lleva el perfil entero, desbloqueado, sí puede leer, y la especificación lo dice (§11) | `engine/spike/store-run.mjs`, `test/wire/page` |
 | W14 | Volver a una copia vieja del dispositivo | Aguanta | `an_old_copy_of_the_database_is_noticed` |
 | W15 | Dos ventanas a la vez | Aguanta | `test/wire/tabs.test.ts` |
-| W16 | Mensajes de control inventados | **Sin probar con este motor** | |
+| W16 | Mensajes de control inventados | **A medias.** Los del motor no hacen nada ni se ven. Los de la app (`__…__`, `hl.*`) no se han probado sobre él | `made_up_messages_of_the_engine_are_nothing` |
 | W17 | Una prueba G7 de otra persona | **Sin probar con este motor** | |
 | W18 | Buscar a alguien en los registros | Aguanta | `the_log_says_who` |
 | W19 | Deducir por tiempos y tamaños | **A medias.** Está escrito qué se deduce (§8). No se tapa | |
 | W20 | Una pieza cambiada | Aguanta: versiones exactas, `cargo deny` y dos compilaciones que tienen que salir iguales | `.github/workflows/wire-engine.yml` |
 | W21 | El reloj del móvil un año mal | Aguanta desde hoy | `a_clock_that_is_wrong_by_a_year_does_not_leave_anybody_without_messages` |
-| W22 | Tirar la web | **Sin probar.** Por diseño, quien está dentro sigue entre doce y catorce horas | |
+| W22 | Tirar la web | Aguanta. Sin web y con los permisos caducados, quien estaba dentro sigue escribiendo, y nadie entra con un permiso caducado. Por diseño dura entre doce y catorce horas; esas horas no se han esperado | `the_web_app_is_down` |
 
 Además, de la auditoría: la base de datos que se corta o no deja escribir (V-24), cuarenta conexiones de una persona (V-18), una página ajena (V-06), el chat de otros (V-05) y un dispositivo retirado mientras está conectado (V-04).
 
 ## Lo que encontraron
 
 Nadie usaba todavía el servidor. Todo está cerrado, con su prueba.
+
+- **Un dispositivo robado y expulsado podía volver a un chat nuevo.** Si el servidor estaba de acuerdo con el ladrón, daba las claves de ese aparato a quien escribía a esa persona por primera vez. La prueba lo consigue sin el registro y no con él (31-dic-2026). Ya estaba escrito como «a medias»; ahora hay una prueba que lo hace.
+- **Al cerrar eso apareció otra puerta.** El mismo aparato podía entrar solo en el chat y recibir lo que se escribiera antes de que nadie mirase el registro. Ahora los mensajes esperan (`a_device_that_was_taken_out_and_comes_in_by_itself_reads_nothing`).
+- **Y si la app se cerraba en mal momento, dejaban de esperar.** Entre apuntar «ya está comprobado» y apuntar quién está fuera había un instante. Ahora lo primero es lo último que se escribe (`dying_while_it_learns_who_is_out_lets_nobody_read`).
 
 - **Sesenta conexiones sin cuenta le hacían gastar 1,3 GB**, y la máquina de Fly tiene 512 MB. Ahora, nada: hasta que alguien dice quién es, solo puede mandar 24 KB.
 - **Una sola persona podía hacer lo mismo** mandando a medias (1,7 GB), sin recoger lo que pedía (351 MB), abriendo 400 conexiones o pidiendo sin parar.

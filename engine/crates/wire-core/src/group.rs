@@ -4,7 +4,7 @@
 use crate::content::{Content, KIND_LEAVE};
 use crate::db::{self, Provider, State};
 use crate::engine::News;
-use crate::extra::{self, KIND_HIDDEN, KIND_PROFILE, KIND_SETTINGS};
+use crate::extra::{self, KIND_HIDDEN, KIND_LOG, KIND_PROFILE, KIND_SETTINGS};
 use crate::{mls, Error, Res};
 use ed25519_dalek::{Signer as _, SigningKey};
 use openmls::prelude::{tls_codec::DeserializeBytes, tls_codec::Serialize, *};
@@ -98,6 +98,8 @@ pub(crate) struct Tools {
     pub random: Random,
     /// What the app has to look at again.
     pub news: Vec<News>,
+    /// The key of the log of accounts, if the app has given it.
+    pub log: Option<[u8; 32]>,
 }
 
 fn mls_id(id: GroupId) -> openmls::prelude::GroupId {
@@ -317,7 +319,28 @@ impl Tools {
         check_group(w.group, staged.group_context(), &all)?;
         self.live.insert(w.group, staged.into_group(&p).map_err(mls)?);
         db::put_group(db, w.group, State::Active, w.seq)?;
+        self.came_in(db, w.group)?;
         self.settle(db, w.group, true)
+    }
+
+    /// This device came into a group. In a private chat it looks up the other person. In a channel those who were there have
+    /// looked at each other when they came: if each new one asked about all, a group of n would be n² questions.
+    pub fn came_in(&mut self, db: &Connection, id: GroupId) -> Res<()> {
+        if self.log.is_some() && self.policy(db, id)?.kind == Kind::Dm {
+            let all = self.members(db, id)?;
+            all.iter().try_for_each(|m| doubt_them(db, id, &self.me, m.account))?;
+        }
+        Ok(())
+    }
+    /// Whether everybody who would read what is written here now is somebody who may: nobody is waiting to be looked up, and no
+    /// device is in that its account has taken out, as far as this one knows.
+    pub fn is_sure(&mut self, db: &Connection, id: GroupId, all: &[Member]) -> Res<bool> {
+        let q = "SELECT EXISTS(SELECT 1 FROM unsure WHERE grp = ?1)";
+        if self.log.is_some() && db.query_row(q, [&id.0], |r| r.get(0))? {
+            return Ok(false);
+        }
+        let out = db::revocations(db)?;
+        Ok(!all.iter().any(|m| out.get(&m.device).is_some_and(|s| s.account() == m.account)))
     }
 
     /// A commit with one change. `None` when there is nothing left to change.
@@ -565,6 +588,9 @@ impl Tools {
             Ok(c) => {
                 for m in &c.added {
                     Self::is_here(db, m.account)?;
+                    if self.log.is_some() {
+                        doubt_them(db, id, &self.me, m.account)?;
+                    }
                 }
                 (c.is_only_keys(), !c.added.is_empty() && matches!(sender, Sender::NewMemberCommit))
             }
@@ -906,6 +932,7 @@ impl Tools {
             {
                 self.news.push(News::Settings);
             }
+            KIND_LOG => crate::log::overhear(db, self.log, who.account, &c.body.0)?,
             _ => {}
         }
         if c.kind >= KIND_HIDDEN {
@@ -967,6 +994,15 @@ impl Tools {
         db::trouble(db, id, seq, why)?;
         db::put_group(db, id, State::Halted, seq)
     }
+}
+
+/// Somebody came into a group, and all that says that the device is still theirs is the server. Nothing is written there until
+/// the log of accounts says it too.
+fn doubt_them(db: &Connection, id: GroupId, me: &Me, who: AccountId) -> Res<()> {
+    if who != me.member.account {
+        db.execute("INSERT INTO unsure VALUES(?1, ?2) ON CONFLICT DO NOTHING", params![id.0, who.0])?;
+    }
+    Ok(())
 }
 
 pub(crate) fn want(db: &Connection, id: GroupId, what: &Intent, when: u64) -> Res<()> {

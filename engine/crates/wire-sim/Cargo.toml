@@ -39,6 +39,7 @@ ed25519-dalek.workspace = true
 k256.workspace = true
 rusqlite.workspace = true
 wire-core.workspace = true
+wire-log.workspace = true
 wire-policy.workspace = true
 wire-server.workspace = true
 wire-types.workspace = true

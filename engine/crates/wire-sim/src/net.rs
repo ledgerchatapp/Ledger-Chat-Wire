@@ -37,6 +37,12 @@ pub fn token(a: AccountId) -> Vec<u8> {
     write(&token_key(), HEAD, &claims(a, OURS, "wire", now() / 1000))
 }
 
+/// One that the web app gave ten minutes ago: the server takes it for some seconds more, and then never again.
+pub fn token_that_ends(a: AccountId, in_seconds: u64) -> Vec<u8> {
+    // The server allows a minute of difference between clocks.
+    write(&token_key(), HEAD, &claims(a, OURS, "wire", now() / 1000 - 660 + in_seconds))
+}
+
 /// Tokens that must not open anything.
 #[derive(Clone, Copy, Debug)]
 pub enum Forged {

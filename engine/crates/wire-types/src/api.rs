@@ -1,7 +1,10 @@
 //! What a device asks of the server, and what it answers. The server knows which device is asking: it has checked its
 //! signature before (docs/protocol/WIRE_SPEC.md §7).
 
-use crate::{wire_enum, wire_struct, AccountId, Blob, Chain, DeviceId, GroupId, List, SignedStatement};
+use crate::{
+    wire_enum, wire_struct, AccountId, Blob, Chain, DeviceId, GroupId, Hash, List, Proven, Question, SignedStatement,
+    Span, MAX_PATH,
+};
 
 pub const MAX_COMMIT: usize = 1 << 20;
 pub const MAX_WELCOME: usize = 1 << 20;
@@ -138,6 +141,10 @@ wire_enum! {
         12 => AppendStatement(SignedStatement),
         /// Which of these entries does the server still have? Asked when it seems to have gone back.
         13 => Common(Places),
+        /// The same as `GetChain`, with the proof that everybody else is given the same.
+        14 => Prove(Question),
+        /// Two devices saw the log at two sizes. Is it one log?
+        15 => LogPath(Span),
     }
 }
 wire_enum! {
@@ -177,6 +184,8 @@ wire_enum! {
         11 => KeyPackageCount(u32),
         /// The last of those entries that the server has, if it has any.
         12 => Common(Option<u64>),
+        13 => Proven(Box<Proven>),
+        14 => LogPath(List<Hash, MAX_PATH>),
     }
 }
 wire_enum! {

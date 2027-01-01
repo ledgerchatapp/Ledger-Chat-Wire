@@ -2,19 +2,20 @@
 
 The message engine, the message server and the protocol of [Ledger Chat](https://github.com/ledgerchatapp/Ledger-Chat). Two or more people write to each other, and the server that carries the messages cannot read them.
 
-> **Nobody outside has reviewed this.** No cryptographer has read it and there is no external audit. The app has it behind a switch that is off.
+> **Nobody outside has reviewed this.** No cryptographer has read it and there is no external audit. The app has it behind a switch that is off. If you can read it, start with [`REVIEW.md`](REVIEW.md).
 
 ## What it is
 
 - **Group encryption:** MLS (RFC 9420) through OpenMLS 0.10.0, unchanged. X25519 with ML-KEM-768, AES-256-GCM, SHA-384, Ed25519. No cryptographic primitive here is ours. Signatures are not post-quantum.
 - **Around it, ours:** who is who, who may do what, how messages are put in order, kept, sent again and recovered.
 - **One server, one operator.** It is not decentralized. It hides what is said, and not who talks to whom.
-- **No XMTP:** no crate, no server and no code of theirs.
+- **No XMTP:** no crate, no server and no code of theirs. `engine/on-our-own.sh` checks it, and builds everything with the network cut.
 
 | Folder | What is in it |
 |---|---|
 | `engine/crates/wire-types` | The bytes, identities and requests |
 | `engine/crates/wire-policy` | The rules of a group, the same on every device and on the server |
+| `engine/crates/wire-log` | The log of accounts: a server that shows different devices to different people is caught |
 | `engine/crates/wire-core` | The engine of a device |
 | `engine/crates/wire-server` | The server, over PostgreSQL |
 | `engine/crates/wire-app`, `wire-wasm` | The same engine for an app and for a browser |
@@ -28,7 +29,7 @@ You need Rust. Nothing else: no account, no database, no network once the crates
 
 ```sh
 cd engine
-cargo test --workspace --release                                       # rules and attacks
+cargo test --workspace --release                                       # rules, attacks, the log of accounts
 cargo run --release -p wire-sim --bin wire-sim -- 1 200 900            # two hundred worlds of bad luck
 ```
 
@@ -44,9 +45,11 @@ export WIRE_DATABASE_URL="host=127.0.0.1 user=postgres password=wire dbname=wire
 
 Of the 22 attacks in [`docs/wire/ATAQUES.md`](docs/wire/ATAQUES.md) (in Spanish):
 
-- **Half:** the server can hide that a device was taken out (W3), or keep back everything after a point (W7). Times and sizes say something (W19).
-- **Not tried with this engine:** made-up control messages (W16), a payment proof of somebody else (W17) and the web app being down (W22).
+- **Half:** the server can keep back everything after a point, and it looks like silence (W7). Times and sizes say something (W19). Made-up control messages were tried in the engine and not in the app (W16).
+- **Not tried here:** a payment proof of somebody else (W17), which lives in the app.
 - **Not measured:** a real phone, a power cut and a full disk.
+
+The app does not use the log of accounts yet: it has to bring its public key (`trustLog`). [`docs/DEPENDENCIAS.md`](docs/DEPENDENCIAS.md) says who we still depend on.
 
 ## Where it comes from
 

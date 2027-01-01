@@ -4,6 +4,7 @@ use crate::store::*;
 use postgres::{Client, NoTls, Row, Transaction};
 #[cfg(feature = "server")]
 use std::time::Duration;
+use wire_log::{Book, Change, MapNode, Nodes};
 use wire_types::*;
 
 const DAY_MS: u64 = 86_400_000;
@@ -177,6 +178,44 @@ fn group_row(group: GroupId, r: &Row) -> Stored<GroupRow> {
     Ok(GroupRow { id: group, epoch, roster_epoch, last_seq, last, last_at, by_name, opened, group_info, tree })
 }
 
+impl Nodes for PgTx<'_> {
+    type Error = StoreError;
+    fn runs(&mut self, which: &[(u8, u64)]) -> Stored<Vec<Hash>> {
+        if which.is_empty() {
+            return Ok(Vec::new());
+        }
+        let levels: Vec<i16> = which.iter().map(|w| w.0.into()).collect();
+        let places: Vec<i64> = which.iter().map(|w| n(w.1)).collect();
+        let q = "SELECT r.hash FROM unnest($1::smallint[], $2::bigint[]) WITH ORDINALITY w(level, at, n)
+                 JOIN log_run r ON r.level = w.level AND r.at = w.at ORDER BY w.n";
+        let all: Vec<Hash> = self.0.query(q, &[&levels, &places])?.iter().map(|r| id(r, 0)).collect::<Stored<_>>()?;
+        if all.len() == which.len() {
+            Ok(all)
+        } else {
+            Err(odd(()))
+        }
+    }
+    fn put_run(&mut self, level: u8, at: u64, hash: Hash) -> Stored<()> {
+        self.0.execute("INSERT INTO log_run VALUES($1, $2, $3)", &[&i16::from(level), &n(at), &&hash[..]])?;
+        Ok(())
+    }
+    fn node(&mut self, hash: &Hash) -> Stored<MapNode> {
+        let r = self.0.query_opt("SELECT node FROM log_node WHERE hash = $1", &[&&hash[..]])?.ok_or(()).map_err(odd)?;
+        MapNode::from_bytes(r.try_get(0)?).map_err(odd)
+    }
+    fn put_node(&mut self, hash: Hash, node: &MapNode) -> Stored<()> {
+        self.0.execute("INSERT INTO log_node VALUES($1, $2)", &[&&hash[..], &node.to_bytes()])?;
+        Ok(())
+    }
+    fn drop_node(&mut self, hash: &Hash) -> Stored<()> {
+        self.0.execute("DELETE FROM log_node WHERE hash = $1", &[&&hash[..]])?;
+        Ok(())
+    }
+}
+
+/// The key of the lock of the log. Always the last one that a transaction takes.
+const LOG: i64 = 7_740;
+
 impl Tx for PgTx<'_> {
     fn chain(&mut self, account: AccountId) -> Stored<Vec<SignedStatement>> {
         let rows =
@@ -200,6 +239,37 @@ impl Tx for PgTx<'_> {
     fn account_of(&mut self, device: DeviceId) -> Stored<Option<AccountId>> {
         let r = self.0.query_opt("SELECT account FROM device WHERE id = $1 AND active", &[&&device.0[..]])?;
         r.map(|r| id(&r, 0).map(AccountId)).transpose()
+    }
+    fn log_has_begun(&mut self) -> Stored<bool> {
+        Ok(self.0.query_one("SELECT era > 0 FROM account_log", &[])?.try_get(0)?)
+    }
+    fn lock_log(&mut self, to_write: bool) -> Stored<Book> {
+        let q = if to_write { "SELECT pg_advisory_xact_lock($1)" } else { "SELECT pg_advisory_xact_lock_shared($1)" };
+        self.0.execute(q, &[&LOG])?;
+        // Asked apart: what this one sees is what there was when the lock was given, and not when it was asked for.
+        let r = self.0.query_one("SELECT era, size, last FROM account_log", &[])?;
+        let last = r.try_get::<_, Option<&[u8]>>(2)?.map(Record::from_bytes).transpose().map_err(odd)?;
+        Ok(Book { era: u(&r, 0)?, size: u(&r, 1)?, last })
+    }
+    fn put_log(&mut self, book: &Book, about: Option<&Change>) -> Stored<()> {
+        let last = book.last.as_ref().map(Wire::to_bytes);
+        self.0
+            .execute("UPDATE account_log SET era = $1, size = $2, last = $3", &[&n(book.era), &n(book.size), &last])?;
+        if let (Some(c), Some(at)) = (about, book.size.checked_sub(1)) {
+            let number = i32::try_from(c.number).map_err(odd)?;
+            let q = "INSERT INTO log_entry VALUES($1, $2, $3, $4, $5)";
+            self.0.execute(q, &[&n(at), &&c.account.0[..], &number, &&c.head[..], &last])?;
+        }
+        Ok(())
+    }
+    fn not_logged(&mut self, account: AccountId) -> Stored<Vec<Change>> {
+        let q = "SELECT s.bytes FROM statement s WHERE s.account = $1
+                 AND NOT EXISTS(SELECT 1 FROM log_entry e WHERE e.account = s.account AND e.number = s.number) ORDER BY s.number";
+        let change = |r: &Row| {
+            let s = SignedStatement::from_bytes(r.try_get(0)?).map_err(odd)?.statement;
+            Ok(Change { account, number: s.number, head: s.hash() })
+        };
+        self.0.query(q, &[&&account.0[..]])?.iter().map(change).collect()
     }
     fn add_key_package(&mut self, device: DeviceId, bytes: &[u8], last_resort: bool) -> Stored<()> {
         if last_resort {
