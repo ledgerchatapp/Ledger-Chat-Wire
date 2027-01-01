@@ -72,7 +72,9 @@ jobs:
           ./kill-a-server.sh 40 60 250 TERM | tee -a "$GITHUB_STEP_SUMMARY"
       - name: The address of a pooler, by mistake
         run: |
-          sudo apt-get install -y --no-install-recommends pgbouncer > /dev/null && sudo systemctl stop pgbouncer
+          sudo apt-get update > /dev/null
+          sudo apt-get install -y --no-install-recommends pgbouncer > /dev/null
+          sudo systemctl stop pgbouncer
           ./behind-a-pooler.sh | tee -a "$GITHUB_STEP_SUMMARY"
       - name: What a quiet phone costs
         run: ./how-much-memory.sh | tee -a "$GITHUB_STEP_SUMMARY"

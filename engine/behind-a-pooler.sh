@@ -5,6 +5,8 @@
 #   WIRE_DATABASE_URL="host=127.0.0.1 user=postgres password=wire dbname=wire sslmode=disable" ./behind-a-pooler.sh
 set -euo pipefail
 cd "$(dirname "$0")"
+POOLER=$(command -v pgbouncer || echo /usr/sbin/pgbouncer)
+[ -x "$POOLER" ] || { echo "PgBouncer is not here: this cannot be tried"; exit 1; }
 cargo build --release --locked -q -p wire-server --features server
 cargo build --release --locked -q -p wire-sim --features load --bin wire-load
 BIN=${CARGO_TARGET_DIR:-target}/release
@@ -26,7 +28,7 @@ INI
 chmod 644 "$dir/pooler.ini"
 # It refuses to run as root.
 as=(); [ "$(id -u)" -ne 0 ] || as=(setpriv --reuid=65534 --regid=65534 --clear-groups)
-"${as[@]}" "$(command -v pgbouncer || echo /usr/sbin/pgbouncer)" "$dir/pooler.ini" > "$dir/log" 2>&1 & pooler=$!
+"${as[@]}" "$POOLER" "$dir/pooler.ini" > "$dir/log" 2>&1 & pooler=$!
 trap 'kill $pooler ${server:-} 2>/dev/null || true; rm -rf "$dir"' EXIT
 for _ in $(seq 50); do (: > /dev/tcp/127.0.0.1/16432) 2>/dev/null && break; sleep 0.1; done
 
