@@ -1,0 +1,108 @@
+# What the engine rests on, by itself (docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md of Ledger-Chat, phase F0): OpenMLS with the
+# post-quantum suite and an encrypted SQLite, built for a browser twice in two computers, and run in Chrome, Firefox and Safari's
+# engine, also with the browser killed while it writes. It came from Ledger-Chat as it was.
+name: What the engine rests on
+
+on:
+  pull_request:
+    paths:
+      - 'engine/**'
+      - '.github/workflows/wire-engine.yml'
+  schedule:
+    # New advisories about what it depends on, without waiting for a change.
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wire-engine-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: engine
+
+jobs:
+  lints:
+    name: The bridges to the browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      # They are empty for any other target. The rest is in engine.yml.
+      - run: cargo clippy --profile spike --target wasm32-unknown-unknown -p wire-spike-wasm -p wire-store-spike-wasm --locked -- -D warnings
+
+  build:
+    name: For the browser (computer ${{ matrix.computer }})
+    strategy:
+      matrix:
+        computer: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo install wasm-bindgen-cli --version 0.2.131 --locked
+      - run: node spike/run.mjs build && node spike/store-run.mjs build
+      - run: sha256sum spike/pkg-*/*_bg.wasm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wire-spike-${{ matrix.computer }}
+          path: engine/spike/pkg-*
+          retention-days: 7
+
+  browsers:
+    name: Runs in ${{ matrix.browser }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { browser: chromium, image: ubuntu-24.04 }
+          - { browser: firefox, image: ubuntu-24.04 }
+          - { browser: webkit, image: macos-15 }
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: built
+      - name: The two computers built the same bytes
+        working-directory: .
+        run: diff -r built/wire-spike-1 built/wire-spike-2 && cp -R built/wire-spike-1/. engine/spike/
+      - name: The browser
+        working-directory: engine/spike
+        run: npm install --no-save --no-package-lock --no-audit --no-fund playwright@1.57.0 && npx --no-install playwright install --with-deps ${{ matrix.browser }}
+      - name: Two people write to each other
+        env:
+          BROWSER: ${{ matrix.browser }}
+        run: node spike/run.mjs
+      - name: An encrypted history that outlives the browser being killed
+        if: ${{ !cancelled() }}
+        env:
+          BROWSER: ${{ matrix.browser }}
+        run: node spike/store-run.mjs
+      - name: With a processor six times slower
+        if: ${{ !cancelled() && matrix.browser == 'chromium' }}
+        env:
+          SLOW: '6'
+        run: node spike/run.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: wire-report-${{ matrix.browser }}
+          path: engine/spike/report-*.json
+          retention-days: 30

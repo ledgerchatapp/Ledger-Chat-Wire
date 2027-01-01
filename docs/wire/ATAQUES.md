@@ -27,7 +27,7 @@ Son los 22 ataques de la parte 9 de `docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md
 | W17 | Una prueba G7 de otra persona, de otra red o para otro | Aguanta, con las claves y la firma de Aztec | `test/wire/attacks.test.ts` |
 | W18 | Buscar a alguien en los registros | Aguanta | `the_log_says_who` |
 | W19 | Deducir por tiempos y tamaños | **A medias.** Está escrito qué se deduce (§8). No se tapa | |
-| W20 | Una pieza cambiada | Aguanta: versiones exactas, `cargo deny` y dos compilaciones que tienen que salir iguales | `.github/workflows/wire-engine.yml` |
+| W20 | Una pieza cambiada | Aguanta: versiones exactas, `cargo deny` y dos compilaciones que tienen que salir iguales | `.github/workflows/engine.yml`, `wire-engine.yml` |
 | W21 | El reloj del móvil un año mal | Aguanta desde hoy | `a_clock_that_is_wrong_by_a_year_does_not_leave_anybody_without_messages` |
 | W22 | Tirar la web | **Aguanta un rato, y está medido.** Quien no pierde la conexión sigue hasta que el servidor la renueva, entre doce y catorce horas. Quien la pierde vuelve durante los diez minutos de su permiso; antes no volvía. Después, lo escrito espera y sale una vez. Abrir la app de cero con la web caída: sin probar | `test/wire/attacks.test.ts`, `test/unit/wire/held-token.test.ts`, `the_web_app_is_down` |
 
