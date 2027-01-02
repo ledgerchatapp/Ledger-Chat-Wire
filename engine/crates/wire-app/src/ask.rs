@@ -247,6 +247,12 @@ impl App {
                 self.carry |= !at(a, "chats").is_null();
                 kept
             }
+            // Now it is known who is in the groups of before, and they can go on here.
+            "oldSettled" => {
+                e.old_is_settled().map_err(text)?;
+                self.carry = true;
+                Value::Null
+            }
             "oldMark" => json!({ "mark": e.old_mark().map_err(text)?, "messages": e.old_count().map_err(text)? }),
             "renew" => {
                 e.renew(now).map_err(text)?;
@@ -309,6 +315,8 @@ fn go_on(e: &mut wire_core::Engine, g: GroupId, now: u64) -> Result<(), Fail> {
     }
     match e.old_chat(g).map_err(text)? {
         Some(OldChat { peer: Some(p), .. }) => e.open_dm(p).map(|_| ()).map_err(text),
+        // Opened now, what is written would reach nobody who came later: who is in it is not known yet.
+        Some(_) if !e.is_old_settled().map_err(text)? => Err("the old network has not been heard whole yet".into()),
         // Only its owner can. For anybody else the group is not here, and the engine says so.
         Some(_) => e.carry_groups(now).map(|_| ()).map_err(text),
         None => Ok(()),

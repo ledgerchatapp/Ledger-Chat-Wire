@@ -101,6 +101,31 @@ fn is_here(db: &Connection, a: AccountId) -> Res<bool> {
     Ok(Devices::from_chain(a, &chain).is_ok_and(|d| !d.active.is_empty()))
 }
 
+/// What is said of a conversation the second time is newer: this browser had not heard yet of what had been done with it in the old network.
+/// Whoever is not in it any more is not waited for, or the first one of its owner to come here would bring back somebody who was put out. Who
+/// has come here already is a matter of this network. False: there is nothing of a list in it, as in a private chat.
+fn heard_again(db: &Connection, c: &OldChat, id: [u8; 32]) -> Res<bool> {
+    if c.peer.is_some() {
+        return Ok(false);
+    }
+    db.execute("UPDATE old_chat SET inside = ?2 WHERE was = ?1", params![c.was, c.inside])?;
+    let waited: Vec<[u8; 32]> = db
+        .prepare_cached("SELECT account FROM old_member WHERE was = ?1 AND came = 0")?
+        .query_map([c.was], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for a in waited.into_iter().filter(|a| !c.people.iter().any(|p| p.0 == *a)) {
+        db.execute("DELETE FROM old_member WHERE was = ?1 AND account = ?2", params![c.was, a])?;
+    }
+    // It has another owner, so it goes on under another name. Not if this person has gone on with it already.
+    let had: [u8; 32] = db.query_row("SELECT grp FROM old_chat WHERE was = ?1", [c.was], |r| r.get(0))?;
+    if had != id && db::group(db, GroupId(had))?.is_none() {
+        let owner = c.owner.map(|a| a.0);
+        db.execute("UPDATE old_chat SET grp = ?2, owner = ?3 WHERE was = ?1", params![c.was, id, owner])?;
+        db.execute("UPDATE old_message SET grp = ?2 WHERE grp = ?1", params![had, id])?;
+    }
+    Ok(true)
+}
+
 impl Engine {
     /// Keeps some of it. Asked again with the same, or with part of it, nothing is there twice. `mark` says how far it got.
     pub fn keep_old(
@@ -120,14 +145,12 @@ impl Engine {
                 let (peer, owner) = (c.peer.map(|a| a.0), c.owner.map(|a| a.0));
                 let id = c.group(me).0;
                 let row = params![c.was, id, peer, owner, c.name, c.description, c.image, c.born, c.inside];
-                // The first time says it: what this person did since then with the group is not undone.
-                if db.execute(q, row)? == 1 {
-                    for a in &c.people {
-                        db.execute(
-                            "INSERT OR IGNORE INTO old_member(was, account) VALUES(?1, ?2)",
-                            params![c.was, a.0],
-                        )?;
-                    }
+                if db.execute(q, row)? == 0 && !heard_again(db, c, id)? {
+                    continue;
+                }
+                for a in &c.people {
+                    let q = "INSERT OR IGNORE INTO old_member(was, account) VALUES(?1, ?2)";
+                    db.execute(q, params![c.was, a.0])?;
                 }
             }
             for (was, m) in messages {
@@ -177,6 +200,14 @@ impl Engine {
         let row = |r: &rusqlite::Row<'_>| Ok((GroupId(r.get(6)?), message(r)?));
         Ok(self.db()?.prepare_cached(q)?.query_row([id], row).optional()?)
     }
+    /// The old network has been heard whole, or there is nobody there any more. Until then this browser may not know that somebody was put out of
+    /// a group, and nobody is let into the groups that come from there.
+    pub fn old_is_settled(&mut self) -> Res<()> {
+        self.step(|db, _| db::set_meta(db, "old_settled", &[1]))
+    }
+    pub fn is_old_settled(&self) -> Res<bool> {
+        Ok(db::get_meta(self.db()?, "old_settled")?.is_some())
+    }
     /// How many messages there are, to compare with how many there were.
     pub fn old_count(&self) -> Res<u64> {
         Ok(self.db()?.query_row("SELECT count(*) FROM old_message", [], |r| r.get(0))?)
@@ -191,8 +222,11 @@ impl Engine {
     /// them and is in this network already. The others are looked for, so it is asked again when one of them appears, and
     /// from time to time. Whoever came once is not brought back: they may have left. Two devices of the owner open the same
     /// group.
-    /// True if there is still somebody who has not come.
+    /// True if there is still somebody who has not come. Before the old network is settled it does nothing.
     pub fn carry_groups(&mut self, now_ms: u64) -> Res<bool> {
+        if !self.is_old_settled()? {
+            return Ok(false);
+        }
         let me = self.me().account;
         let mut waits = false;
         for (g, c) in self.old_chats()? {
