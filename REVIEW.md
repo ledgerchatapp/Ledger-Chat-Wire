@@ -9,7 +9,7 @@ Thank you. It is some 9,000 lines of Rust, another 5,000 that try to break them,
 3. `engine/crates/wire-policy/src/lib.rs`: which commits are allowed. 380 lines. **If this is wrong, everything is.**
 4. `engine/crates/wire-core/src/group.rs`: how we use OpenMLS. Look at `take_commit`, `take_message`, `come_in` and `commit`.
 5. `engine/crates/wire-log`: the Merkle log and map, and what a device checks. 700 lines.
-6. `engine/crates/wire-sim/tests/attacks.rs` and `log.rs`: what we tried. What is missing there is what we did not think of.
+6. `engine/crates/wire-sim/tests/attacks.rs` and `log.rs`: what we tried. `stops.rs`: the disk stopped at each place, one by one. What is missing there is what we did not think of.
 
 ## Five questions
 
