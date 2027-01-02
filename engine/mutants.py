@@ -2,7 +2,7 @@
 """Breaks the engine on purpose, one piece at a time, and checks that the simulator notices.
 
 A simulator that finds nothing may be one that looks at nothing. Each entry removes one protection; if no law breaks
-in the given number of seeds, and no test of attacks fails either, this script fails. It works on a copy and leaves the repository as it was.
+in the given number of seeds, and no test fails either, this script fails. It works on a copy and leaves the repository as it was.
 
     python3 mutants.py [seeds] [steps] [part of a name]
 """
@@ -17,6 +17,8 @@ MUTANTS = [
      "db::took(db, id, e.seq, e.id, e.accepted_at)?;\n        if e.is_commit",
      'db::took(db, id, e.seq, e.id, e.accepted_at)?;\n        db.execute_batch("COMMIT; BEGIN")?;\n        if e.is_commit'),
     ("after a failed write it trusts its memory", f"{CORE}/engine.rs", "self.tools.live.clear();", ""),
+    ("a disk that does not answer is taken for a key that is missing", f"{CORE}/group.rs",
+     "if matches!(e, ProcessMessageError::InvalidCommit(StageCommitError::MissingDecryptionKey))", "if false"),
     ("a half undone step is read as true", f"{CORE}/engine.rs", "if !db.is_autocommit() {", "if false {"),
     ("a message is closed again every time", f"{CORE}/group.rs", "Some(s) => s,\n                None => {", "Some(_) | None => {"),
     ("news that comes with a question on its way is forgotten", f"{CORE}/engine.rs",
@@ -85,8 +87,12 @@ def main():
             by_a_test = ""
             if not run.returncode:
                 # Bad luck did not get there in these seeds. There may be a test that goes straight to it.
-                tests = subprocess.run(["cargo", "test", "-q", "--release", "-p", "wire-sim", "-p", "wire-log", "--test", "attacks", "--test", "log", "--target-dir", target], cwd=copy, capture_output=True, text=True)
-                by_a_test = next((l for l in tests.stdout.splitlines() if l.startswith("test ") and "FAILED" in l), "failed" if tests.returncode else "")
+                # Those that stop the disk at every place take minutes, so they are for what the others do not see.
+                for which in (["-p", "wire-log", "--test", "attacks", "--test", "log"], ["--test", "stops"]):
+                    tests = subprocess.run(["cargo", "test", "-q", "--release", "-p", "wire-sim", *which, "--target-dir", target], cwd=copy, capture_output=True, text=True)
+                    by_a_test = next((l for l in tests.stdout.splitlines() if l.startswith("test ") and "FAILED" in l), "failed" if tests.returncode else "")
+                    if by_a_test:
+                        break
             print(f"{'seen  ' if run.returncode or by_a_test else 'MISSED'} {name}: {(seen or by_a_test)[:110]}", flush=True)
             if not run.returncode and not by_a_test:
                 missed.append(name)

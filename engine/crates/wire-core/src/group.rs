@@ -551,6 +551,11 @@ impl Tools {
                 Err(e) => match mls(&e) {
                     why @ Error::Db(_) => return Err(why),
                     why if matches!(e, ProcessMessageError::LibraryError(_)) => return Err(why),
+                    // OpenMLS also says this when the database did not answer as it read its keys, and keeps that to itself.
+                    // It is read again before taking it for a change that is not for this device.
+                    why if matches!(e, ProcessMessageError::InvalidCommit(StageCommitError::MissingDecryptionKey)) => {
+                        return Err(why)
+                    }
                     _ => None,
                 },
             },
