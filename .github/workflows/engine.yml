@@ -183,7 +183,12 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install "$RUST" --profile minimal -c clippy -t wasm32-unknown-unknown && rustup default "$RUST"
       - run: cargo install wasm-bindgen-cli --version "$WASM_BINDGEN" --locked
-      - run: ../scripts/wire/engine.sh "$RUNNER_TEMP/engine" && sha256sum "$RUNNER_TEMP"/engine/* && gzip -9c "$RUNNER_TEMP/engine/wire_wasm_bg.wasm" | wc -c
+      # With the recipe of the app, and not with what this computer happens to have: the numbers are the ones of what people download.
+      - working-directory: .
+        run: |
+          docker build --progress plain -f infra/wire/browser.Dockerfile --output "type=local,dest=$RUNNER_TEMP/engine" .
+          (cd "$RUNNER_TEMP/engine" && sha256sum *) | tee -a "$GITHUB_STEP_SUMMARY"
+          gzip -9c "$RUNNER_TEMP/engine/wire_wasm_bg.wasm" | wc -c
       - run: RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo clippy --release --locked -p wire-wasm --features lab --target wasm32-unknown-unknown -- -D warnings
       - run: ./browser/build.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
