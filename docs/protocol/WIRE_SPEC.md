@@ -90,6 +90,7 @@ People arrive here from XMTP one by one, on different days, each with the histor
 
 - The account of an XMTP inbox is the number of the address that made it (§3), which is nearly always the inbox itself.
 - **Only the owner can go on with a group,** because the name is made with their account. Two of their devices make the same one. For the others the old group is there to be read until then, and they are let in when they come, if they were in it. Whoever came once is not brought back.
+- **Nobody is let in until the old network has been heard whole** (`oldSettled`), or has closed. A browser where the app was closed does not know that somebody was put out of a group there, and the first device of the owner to come would bring them back. What is read later of a group corrects what was read before: who is not in it any more is not waited for.
 - Members may invite in these groups, as they could there.
 - The messages keep the name that they had: others answer to it by that name.
 - Nothing of the old history is told to the server. It lives in the encrypted database, and the old files are not touched.

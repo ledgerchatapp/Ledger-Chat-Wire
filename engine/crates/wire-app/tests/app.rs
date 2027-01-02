@@ -417,6 +417,13 @@ fn an_old_group_goes_on_here() {
     }
     assert_eq!(old_group(&mut ana)["state"], "old");
     let g = old_group(&mut ana)["id"].as_str().unwrap().to_owned();
+    // Until the old network has been heard whole it only can be read: what is written now would reach nobody who came later.
+    run(&mut s, &mut [&mut ana, &mut tablet], NOW + 500);
+    assert_eq!(old_group(&mut ana)["state"], "old");
+    assert!(ana.app.call("send", &json!({ "group": g, "text": "too soon" }), NOW).is_err());
+    for p in [&mut ana, &mut tablet] {
+        p.app.call("oldSettled", &json!({}), NOW + 600).unwrap();
+    }
     run(&mut s, &mut [&mut ana, &mut tablet], NOW + 1_000);
     for p in [&mut ana, &mut tablet] {
         let c = old_group(p);
@@ -455,6 +462,67 @@ fn an_old_group_goes_on_here() {
     run(&mut s, &mut [&mut cat], NOW + 300_000_000);
     run(&mut s, &mut [&mut ana, &mut cat], NOW + 300_001_000);
     assert_eq!((old_group(&mut cat)["id"].as_str(), old_group(&mut cat)["name"].as_str()), (Some(&*g), Some("Family")));
+}
+
+/// Ana puts Ben out of the group in the old network, from her phone. Her tablet had the app closed: in its files Ben is still there. He does not come
+/// back, whichever of the two comes first, and however many times they connect.
+#[test]
+fn who_was_put_out_stays_out() {
+    for tablet_first in [true, false] {
+        let mut s = Server::default();
+        let (mut ana, mut tablet, mut ben, mut cat) = (phone(1, 1), phone(1, 2), phone(2, 3), phone(3, 4));
+        run(&mut s, &mut [&mut ana, &mut tablet, &mut ben, &mut cat], NOW);
+        let before = old_history(&ana, &[&ana, &ben, &cat]);
+        let after = old_history(&ana, &[&ana, &cat]);
+        tablet.app.call("keepOld", &before, NOW).unwrap();
+        ana.app.call("keepOld", &after, NOW).unwrap();
+        let settle = |p: &mut Phone, at: u64| drop(p.app.call("oldSettled", &json!({}), at).unwrap());
+        if !tablet_first {
+            settle(&mut ana, NOW + 1);
+        }
+        for t in 1..6 {
+            run(&mut s, &mut [&mut ana, &mut tablet, &mut ben, &mut cat], NOW + t * 1_000);
+        }
+        // The tablet has not let in anybody by itself. Now it hears the old network, and with it that Ben is not there.
+        tablet.app.call("keepOld", &after, NOW + 7_000).unwrap();
+        settle(&mut tablet, NOW + 7_001);
+        settle(&mut ana, NOW + 7_002);
+        for t in 8..20 {
+            run(&mut s, &mut [&mut ana, &mut tablet, &mut ben, &mut cat], NOW + t * 1_000);
+        }
+        for p in [&mut ana, &mut tablet, &mut cat] {
+            assert_eq!(old_group(p)["state"], "in", "tablet first: {tablet_first}");
+        }
+        assert!(old_group(&mut ben).is_null(), "tablet first: {tablet_first}");
+        let g = old_group(&mut ana)["id"].as_str().unwrap().to_owned();
+        let inside = ana.app.call("members", &json!({ "group": g }), NOW + 20_000).unwrap();
+        assert_eq!(inside.as_array().unwrap().len(), 2);
+    }
+}
+
+/// What was not known at first of a group is corrected by what is read later, until somebody has gone on with it: another owner, and whether this
+/// person is still in it. Its messages go with it.
+#[test]
+fn an_old_group_is_heard_again() {
+    let mut s = Server::default();
+    let (mut ana, mut ben, mut cat) = (phone(1, 1), phone(2, 2), phone(3, 3));
+    run(&mut s, &mut [&mut ana, &mut ben, &mut cat], NOW);
+    cat.app.call("keepOld", &old_history(&ana, &[&ana, &ben, &cat]), NOW).unwrap();
+    let first = old_group(&mut cat);
+    // Ana had left it, and it is Ben's now.
+    let mut later = old_history(&ben, &[&ben, &cat]);
+    later["messages"] = json!([]);
+    cat.app.call("keepOld", &later, NOW + 1).unwrap();
+    let then = old_group(&mut cat);
+    assert_ne!(first["id"], then["id"]);
+    assert_eq!(then["owner"].as_str(), Some(&*account_of(&ben)));
+    assert_eq!(texts(&mut cat, then["id"].as_str().unwrap()).len(), 5);
+    // And then Cat was put out.
+    let mut out = old_history(&ben, &[&ben]);
+    (out["messages"], out["chats"][0]["inside"]) = (json!([]), json!(false));
+    cat.app.call("keepOld", &out, NOW + 2).unwrap();
+    assert_eq!(old_group(&mut cat)["inside"], false);
+    assert_eq!(texts(&mut cat, then["id"].as_str().unwrap()).len(), 5);
 }
 
 /// An old private chat goes on with whoever was there, also if they have not come yet.
