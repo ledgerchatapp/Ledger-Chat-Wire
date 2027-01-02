@@ -27,6 +27,15 @@ Thank you. It is some 9,000 lines of Rust, another 5,000 that try to break them,
 - Whoever serves the web app can change the engine and its checks.
 - Contract wallets (ERC-1271) cannot come in.
 
+## Is it the one that people download?
+
+```sh
+docker build -f infra/wire/browser.Dockerfile --output engine-for-browsers . && sha256sum engine-for-browsers/*
+```
+
+The image of the app makes it with the same recipe from this source, and its workflow "Message engine" compares both, byte by byte. The app serves it as
+`/wire/<version>/wire_wasm_bg.wasm`, and only in a copy with our engine switched on.
+
 ## Breaking it
 
 ```sh

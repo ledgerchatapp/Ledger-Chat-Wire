@@ -26,14 +26,16 @@ TERMINADO SIGNIFICA, con una prueba enlazada para cada una
 TRABAJO, EN ESTE ORDEN. Un PR por punto. No empieces uno sin cerrar el anterior.
  A. Una sola fuente. Ledger-Chat usa este repositorio por el número de un commit, y borra su
     engine/. Prueba: su imagen compila el mismo programa, byte a byte, que el CI de aquí.
- B. El registro de cuentas en la app. lib/wire llama a trustLog con la llave pública, que va en
+ B. Hecho el 1 de enero en Ledger-Chat (#1114).
+    El registro de cuentas en la app. lib/wire llama a trustLog con la llave pública, que va en
     la app y no la da el servidor. La nota «log» se enseña con palabras claras. Primero el
     servidor con WIRE_LOG_KEY; después la app. Prueba: dos personas en la app compilada, y una
     con la llave equivocada, que no deja entrar a nadie y lo dice.
- C. La copia de prueba y los dos móviles (Ledger-Chat, docs/wire/COPIA_DE_PRUEBA.md). Antes del
-    8 de enero.
+ C. La copia de prueba, en marcha desde el 2 de enero (Ledger-Chat, docs/wire/COPIA_DE_PRUEBA.md).
+    Faltan los dos móviles, antes del 8 de enero.
  D. Hecho el 31 de diciembre en Ledger-Chat (#1084): W16, W17 y W22 atacados desde la app.
- E. El hueco del paso: lo que llegó por la red antigua sin abrir la app antes del cambio. O se
+ E. Hecho el 2 de enero en Ledger-Chat (#1120), sin probar contra la red de XMTP de verdad.
+    El hueco del paso: lo que llegó por la red antigua sin abrir la app antes del cambio. O se
     recoge una última vez antes del 1 de febrero, o se avisa a cada persona con días.
  F. «Escribiendo», presencia y llamadas con su clave aparte (WIRE_SPEC §13). Si no llega a
     tiempo, el paso se hace sin ello y se dice.

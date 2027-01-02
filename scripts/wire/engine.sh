@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the message engine for browsers from engine/, into the folder that is given. Used by the image of the app
-# (Dockerfile) and by the workflow "Message engine", which checks that both make the same program, byte by byte.
+# Builds the message engine for browsers from engine/, into the folder that is given. Run as infra/wire/browser.Dockerfile does, it gives the
+# bytes that the app serves. With another clang it works just as well, and gives others.
 set -euo pipefail
 out="$(mkdir -p "$1" && cd "$1" && pwd)"
 root="$(cd "$(dirname "$0")/../.." && pwd)"

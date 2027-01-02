@@ -1,16 +1,16 @@
 # Lo que se ha intentado contra nuestro motor
 
-Son los 22 ataques de la parte 9 de `docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md`, en [Ledger-Chat](https://github.com/ledgerchatapp/Ledger-Chat). Cada fila dice qué prueba lo intenta; las que empiezan por `test/` están en ese repositorio, con la app. Es una revisión nuestra: no sustituye a la de alguien de fuera. Al 1 de enero de 2027. **Esta es la única lista:** en Ledger-Chat solo hay un enlace a ella.
+Son los 22 ataques de la parte 9 de `docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md`, en [Ledger-Chat](https://github.com/ledgerchatapp/Ledger-Chat). Cada fila dice qué prueba lo intenta; las que empiezan por `test/` están en ese repositorio, con la app. Es una revisión nuestra: no sustituye a la de alguien de fuera. Al 2 de enero de 2027. **Esta es la única lista:** en Ledger-Chat solo hay un enlace a ella.
 
-**De un vistazo:** los 22 están intentados: 20 aguantan en el motor y 2 se quedan a medias (W7 y W19). Con esos dos, con el W3 sin encender, sin móviles de verdad y sin nadie de fuera que lo haya leído, la puerta del 15 de enero **no está cumplida**.
+**De un vistazo:** los 22 están intentados: 20 aguantan en el motor y 2 se quedan a medias (W7 y W19). Con esos dos, sin una semana de prueba en móviles de verdad y sin nadie de fuera que lo haya leído, la puerta del 15 de enero **no está cumplida**.
 
-**El W3 aguanta en el motor, y la app aún no lo usa.** Tiene que llevar la llave pública del registro de cuentas (`trustLog`). Hasta entonces, para la gente sigue a medias.
+**El W3 aguanta también en la app desde el 1 de enero de 2027.** Lleva dentro la llave pública del registro de cuentas (`NEXT_PUBLIC_WIRE_LOG_KEY`), y con el motor encendido no se construye una versión para ledgerchat.org sin ella. Lo prueba `test/wire/log.test.ts`. Como todo el motor, para la gente sigue apagado.
 
 | # | Ataque | Estado | Dónde se prueba |
 |---|---|---|---|
 | W1 | El servidor mete un dispositivo suyo en un chat | Aguanta | `a_stranger_let_in_by_the_server_stops_everybody` |
 | W2 | El servidor da una clave falsa de un contacto | Aguanta | `a_device_nobody_vouches_for_does_not_come_in` |
-| W3 | El servidor enseña dispositivos distintos a cada persona | Aguanta con el registro de cuentas. No se deja entrar ni se escribe a nadie sin su prueba, y dos personas que se escriben descubren dos registros. Dos que no tienen a nadie en común, no (`WIRE_SPEC.md` §12) | `tests/log.rs`, `wire-log/tests/log.rs`, `a_device_that_was_taken_out_is_not_let_in_although_the_server_offers_it` |
+| W3 | El servidor enseña dispositivos distintos a cada persona | Aguanta con el registro de cuentas. No se deja entrar ni se escribe a nadie sin su prueba, y dos personas que se escriben descubren dos registros. Dos que no tienen a nadie en común, no (`WIRE_SPEC.md` §12) | `tests/log.rs`, `wire-log/tests/log.rs`, `a_device_that_was_taken_out_is_not_let_in_although_the_server_offers_it`, `test/wire/log.test.ts` |
 | W4 | Dos cambios a la vez | Aguanta | El simulador, ley 5, y `two_new_devices_at_once` |
 | W5 | Un cambio mal hecho | Aguanta. Quien no puede seguirlo vuelve a entrar solo | `a_broken_change_is_overcome`, `one_person_gives_hard_work` |
 | W6 | Mandar sin permiso | Aguanta | `the_rules_change_only_by_who_may`, `an_admin_invites_and_a_member_does_not` |
@@ -27,7 +27,7 @@ Son los 22 ataques de la parte 9 de `docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md
 | W17 | Una prueba G7 de otra persona, de otra red o para otro | Aguanta, con las claves y la firma de Aztec | `test/wire/attacks.test.ts` |
 | W18 | Buscar a alguien en los registros | Aguanta | `the_log_says_who` |
 | W19 | Deducir por tiempos y tamaños | **A medias.** Está escrito qué se deduce (§8). No se tapa | |
-| W20 | Una pieza cambiada | Aguanta: versiones exactas, `cargo deny` y dos compilaciones que tienen que salir iguales | `.github/workflows/engine.yml`, `wire-engine.yml` |
+| W20 | Una pieza cambiada | Aguanta: versiones exactas, `cargo deny` y dos ordenadores que tienen que dar los mismos bytes, con la receta de la app (`infra/wire/browser.Dockerfile`) | `.github/workflows/engine.yml`, `wire-engine.yml` |
 | W21 | El reloj del móvil un año mal | Aguanta desde hoy | `a_clock_that_is_wrong_by_a_year_does_not_leave_anybody_without_messages` |
 | W22 | Tirar la web | **Aguanta un rato, y está medido.** Quien no pierde la conexión sigue hasta que el servidor la renueva, entre doce y catorce horas. Quien la pierde vuelve durante los diez minutos de su permiso; antes no volvía. Después, lo escrito espera y sale una vez. Abrir la app de cero con la web caída: sin probar | `test/wire/attacks.test.ts`, `test/unit/wire/held-token.test.ts`, `the_web_app_is_down` |
 
@@ -37,6 +37,7 @@ Además, de la auditoría: la base de datos que se corta o no deja escribir (V-2
 
 Nadie usaba todavía el servidor. Todo está cerrado, con su prueba.
 
+- **Un disco que no contestaba se tomaba por una llave que falta** (2-ene-2027). Si fallaba justo al leer las llaves para seguir un cambio del grupo, el motor borraba el grupo y volvía a entrar, y lo dicho entre medias podía perderse. OpenMLS esconde ese fallo del disco. Lo encontró `tests/stops.rs`, que para el disco en cada punto posible, uno por uno.
 - **Un dispositivo robado y expulsado podía volver a un chat nuevo.** Si el servidor estaba de acuerdo con el ladrón, daba las claves de ese aparato a quien escribía a esa persona por primera vez. La prueba lo consigue sin el registro y no con él (31-dic-2026). Ya estaba escrito como «a medias»; ahora hay una prueba que lo hace.
 - **Al cerrar eso apareció otra puerta.** El mismo aparato podía entrar solo en el chat y recibir lo que se escribiera antes de que nadie mirase el registro. Ahora los mensajes esperan (`a_device_that_was_taken_out_and_comes_in_by_itself_reads_nothing`).
 - **Y si la app se cerraba en mal momento, dejaban de esperar.** Entre apuntar «ya está comprobado» y apuntar quién está fuera había un instante. Ahora lo primero es lo último que se escribe (`dying_while_it_learns_who_is_out_lets_nobody_read`).
