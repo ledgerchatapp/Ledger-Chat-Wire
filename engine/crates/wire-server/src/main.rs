@@ -3,15 +3,16 @@
 mod limits;
 
 use ed25519_dalek::SigningKey;
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use limits::{Counted, People, Person};
+use limits::{Counted, Meter, People, Person};
 use rand_core::{OsRng, TryRngCore};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{oneshot, Notify};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request as Http, Response as HttpResponse};
 use tokio_tungstenite::tungstenite::protocol::{
     frame::{
@@ -21,6 +22,7 @@ use tokio_tungstenite::tungstenite::protocol::{
     WebSocketConfig,
 };
 use tokio_tungstenite::tungstenite::{Bytes, Message};
+use tokio_tungstenite::WebSocketStream;
 use wire_server::{gate::Gate, pg, store::Tx, Service};
 use wire_types::*;
 
@@ -36,6 +38,11 @@ const LIFE: Duration = Duration::from_secs(12 * 3_600);
 /// PostgreSQL takes less than 8,000 bytes in one notice, and refuses the whole transaction if there are more. Written in
 /// hexadecimal, a byte is two.
 const NOTICE: usize = 7_900 / 2;
+
+/// The one of the C library keeps what it was once given: with 9,500 phones gone, the 94 MB that they took were still here. This one
+/// gives it back in seconds. How is in engine/.cargo/config.toml, and goes into the program when it is built.
+#[global_allocator]
+static MEMORY: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 type Fault = Box<dyn std::error::Error + Send + Sync>;
 
@@ -80,17 +87,66 @@ struct Job {
     done: oneshot::Sender<Response>,
 }
 
-type Mailbox = mpsc::Sender<Push>;
+/// What waits for one connection, and whether it has been closed. The channel of the library keeps room for thirty-two from the
+/// start: 1.8 KB for each quiet phone, more than all the rest that is known of it. This one keeps nothing until something comes.
+#[derive(Default)]
+struct Mailbox {
+    waiting: Mutex<Option<VecDeque<Push>>>,
+    bell: Notify,
+}
+impl Mailbox {
+    /// Notices that can wait. Whoever does not take them in this many is let go.
+    const MOST: usize = 256;
+    fn open() -> Arc<Self> {
+        Arc::new(Self { waiting: Mutex::new(Some(VecDeque::new())), bell: Notify::new() })
+    }
+    /// Whether it is still of use.
+    fn put(&self, p: &Push) -> bool {
+        let mut w = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        if w.as_ref().is_some_and(|w| w.len() >= Self::MOST) {
+            *w = None;
+        }
+        if let Some(w) = w.as_mut() {
+            w.push_back(p.clone());
+        }
+        self.bell.notify_one();
+        w.is_some()
+    }
+    /// The next one, or nothing once it is closed. Nothing is lost if the one who waits stops waiting.
+    async fn take(&self) -> Option<Push> {
+        loop {
+            {
+                let mut w = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+                let all = w.as_mut()?;
+                if let Some(p) = all.pop_front() {
+                    if all.is_empty() {
+                        *all = VecDeque::new();
+                    }
+                    return Some(p);
+                }
+            }
+            self.bell.notified().await;
+        }
+    }
+}
+/// The side of whoever puts things in. When it goes, the mailbox is closed.
+struct Slot(Arc<Mailbox>);
+impl Drop for Slot {
+    fn drop(&mut self) {
+        *self.0.waiting.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.0.bell.notify_one();
+    }
+}
 #[derive(Default)]
 struct Hub {
     next: AtomicU64,
-    here: Mutex<HashMap<DeviceId, Vec<(u64, Mailbox)>>>,
+    here: Mutex<HashMap<DeviceId, Vec<(u64, Slot)>>>,
 }
 impl Hub {
-    fn join(&self, d: DeviceId, m: Mailbox) -> u64 {
-        let n = self.next.fetch_add(1, Relaxed);
-        self.here.lock().unwrap_or_else(PoisonError::into_inner).entry(d).or_default().push((n, m));
-        n
+    fn join(&self, d: DeviceId) -> (u64, Arc<Mailbox>) {
+        let (n, m) = (self.next.fetch_add(1, Relaxed), Mailbox::open());
+        self.here.lock().unwrap_or_else(PoisonError::into_inner).entry(d).or_default().push((n, Slot(m.clone())));
+        (n, m)
     }
     fn leave(&self, d: DeviceId, n: u64) {
         let mut all = self.here.lock().unwrap_or_else(PoisonError::into_inner);
@@ -105,7 +161,7 @@ impl Hub {
     fn tell(&self, d: DeviceId, p: &Push) {
         let mut all = self.here.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(v) = all.get_mut(&d) {
-            v.retain(|x| x.1.try_send(p.clone()).is_ok());
+            v.retain(|x| x.1 .0.put(p));
         }
     }
 }
@@ -257,7 +313,25 @@ fn in_parts(answer: &Bytes) -> impl Iterator<Item = Message> + '_ {
     })
 }
 
-async fn serve(stream: TcpStream, shared: Arc<Shared>) -> Result<(), Fault> {
+type Out = SplitSink<WebSocketStream<Counted>, Message>;
+type In = SplitStream<WebSocketStream<Counted>>;
+/// Somebody who has said who they are.
+struct Guest {
+    device: DeviceId,
+    account: AccountId,
+    person: limits::Seat,
+    out: Out,
+    input: In,
+    meter: Arc<Meter>,
+    /// By chance, so that not everybody who came at once leaves at once.
+    chance: u8,
+}
+fn say(m: FromServer) -> Message {
+    Message::Binary(m.to_bytes().into())
+}
+
+/// From an open socket to somebody who has said who they are. Nobody, if they are not let in.
+async fn greet(stream: TcpStream, shared: &Shared) -> Result<Option<Guest>, Fault> {
     stream.set_nodelay(true)?;
     let (stream, meter) = Counted::new(stream, &shared.people);
     let origins = shared.origins.clone();
@@ -275,13 +349,12 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>) -> Result<(), Fault> {
     };
     // The library keeps 128 KB for each connection to read into: with ten thousand quiet phones, 1.3 GB of nothing.
     let limits = WebSocketConfig::default()
-        .read_buffer_size(4 * 1024)
+        .read_buffer_size(1024)
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME));
     let accept = tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(limits));
     let ws = tokio::time::timeout(Duration::from_secs(10), accept).await??;
     let (mut out, mut input) = ws.split();
-    let say = |m: FromServer| Message::Binary(m.to_bytes().into());
 
     let mut challenge = [0; 32];
     OsRng.try_fill_bytes(&mut challenge).map_err(|_| "no randomness")?;
@@ -297,26 +370,61 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>) -> Result<(), Fault> {
     let Some((device, account)) = auth else {
         shared.count.refused.fetch_add(1, Relaxed);
         meter.give(out.send(say(FromServer::Goodbye(Refusal::NotAllowed)))).await?;
-        return Ok(());
+        return Ok(None);
     };
     let Some(person) = shared.people.sit(account) else {
         shared.count.too_many.fetch_add(1, Relaxed);
         meter.give(out.send(say(FromServer::Goodbye(Refusal::TooMany)))).await?;
-        return Ok(());
+        return Ok(None);
     };
     meter.is(&person.0);
     meter.give(out.send(say(FromServer::Ready))).await?;
+    Ok(Some(Guest { device, account, person, out, input, meter, chance: challenge[0] }))
+}
 
-    let (mailbox, mut pushes) = mpsc::channel(256);
-    let seat = shared.hub.join(device, mailbox);
+/// One request and its answer. `may` is whether this device has any left.
+async fn answer(g: &mut Guest, shared: &Shared, bytes: Bytes, may: bool) -> Result<(), Fault> {
+    let size = bytes.len();
+    let FromDevice::Ask(ask) = FromDevice::from_bytes(&bytes)? else { return Err("out of turn".into()) };
+    drop(bytes);
+    shared.count.requests.fetch_add(1, Relaxed);
+    let (done, answer) = oneshot::channel();
+    let may = may && g.person.0.may(&ask.request, size);
+    let mut room = if may { shared.people.room(&g.person.0, &ask.request).await } else { None };
+    let job = Job { device: g.device, account: g.account, request: ask.request, who: g.person.0.clone(), done };
+    let response = if !may {
+        shared.count.too_many.fetch_add(1, Relaxed);
+        Response::Refused(Refusal::TooMany)
+    } else if room.is_none() || shared.jobs.try_send(job).is_err() {
+        shared.count.busy.fetch_add(1, Relaxed);
+        Response::Refused(Refusal::Busy)
+    } else {
+        answer.await.unwrap_or(Response::Refused(Refusal::Busy))
+    };
+    g.meter.whole();
+    let answer = Bytes::from(FromServer::Answer(Answer { n: ask.n, response }).to_bytes());
+    if let Some(room) = &mut room {
+        room.fit(answer.len());
+    }
+    for part in in_parts(&answer) {
+        g.meter.give(g.out.send(part)).await?;
+    }
+    Ok(())
+}
+
+/// Coming in and being answered take room, and nobody is doing either most of the time: each is kept apart (`Box::pin`) and only
+/// while it lasts. What is left here is what a quiet phone costs, and there is a test of how much that is.
+async fn serve(stream: TcpStream, shared: Arc<Shared>) -> Result<(), Fault> {
+    let Some(mut g) = Box::pin(greet(stream, &shared)).await? else { return Ok(()) };
+    let (seat, pushes) = shared.hub.join(g.device);
     let (mut tokens, mut last) = (BURST, Instant::now());
     let (mut heard, mut ping) = (Instant::now(), tokio::time::interval(PING_EVERY));
-    let end = tokio::time::sleep(LIFE + Duration::from_secs(u64::from(challenge[0]) * 28));
+    let end = tokio::time::sleep(LIFE + Duration::from_secs(u64::from(g.chance) * 28));
     tokio::pin!(end);
     let done: Result<(), Fault> = async {
         loop {
             tokio::select! {
-                m = input.next() => {
+                m = g.input.next() => {
                     let Some(m) = m else { return Ok(()) };
                     heard = Instant::now();
                     tokens = (tokens + last.elapsed().as_secs_f64() * PER_SECOND).min(BURST) - 1.0;
@@ -327,51 +435,26 @@ async fn serve(stream: TcpStream, shared: Arc<Shared>) -> Result<(), Fault> {
                     let bytes = match m? {
                         Message::Binary(b) => b,
                         Message::Close(_) => return Ok(()),
-                        Message::Ping(_) | Message::Pong(_) => { meter.whole(); continue }
+                        Message::Ping(_) | Message::Pong(_) => { g.meter.whole(); continue }
                         _ => return Err("not our language".into()),
                     };
-                    let size = bytes.len();
-                    let FromDevice::Ask(ask) = FromDevice::from_bytes(&bytes)? else { return Err("out of turn".into()) };
-                    drop(bytes);
-                    shared.count.requests.fetch_add(1, Relaxed);
-                    let (done, answer) = oneshot::channel();
-                    let may = tokens >= 0.0 && person.0.may(&ask.request, size);
-                    let mut room = if may { shared.people.room(&person.0, &ask.request).await } else { None };
-                    let job = Job { device, account, request: ask.request, who: person.0.clone(), done };
-                    let response = if !may {
-                        shared.count.too_many.fetch_add(1, Relaxed);
-                        Response::Refused(Refusal::TooMany)
-                    } else if room.is_none() || shared.jobs.try_send(job).is_err() {
-                        shared.count.busy.fetch_add(1, Relaxed);
-                        Response::Refused(Refusal::Busy)
-                    } else {
-                        answer.await.unwrap_or(Response::Refused(Refusal::Busy))
-                    };
-                    meter.whole();
-                    let answer = Bytes::from(FromServer::Answer(Answer { n: ask.n, response }).to_bytes());
-                    if let Some(room) = &mut room {
-                        room.fit(answer.len());
-                    }
-                    for part in in_parts(&answer) {
-                        meter.give(out.send(part)).await?;
-                    }
-                    drop(room);
+                    Box::pin(answer(&mut g, &shared, bytes, tokens >= 0.0)).await?;
                 }
-                p = pushes.recv() => {
+                p = pushes.take() => {
                     let Some(p) = p else { return Ok(()) };
-                    meter.give(out.send(say(FromServer::Push(p)))).await?;
+                    g.meter.give(g.out.send(say(FromServer::Push(p)))).await?;
                 }
                 _ = ping.tick() => {
                     if heard.elapsed() > SILENCE { return Ok(()) }
-                    meter.give(out.send(Message::Ping(Vec::new().into()))).await?;
+                    g.meter.give(g.out.send(Message::Ping(Vec::new().into()))).await?;
                 }
                 () = &mut end => return Ok(()),
             }
         }
     }
     .await;
-    shared.hub.leave(device, seat);
-    let _ = meter.give(out.close()).await;
+    shared.hub.leave(g.device, seat);
+    let _ = g.meter.give(g.out.close()).await;
     done
 }
 
@@ -432,10 +515,17 @@ async fn main() -> Result<(), Fault> {
     });
     // A database that is being made, that is waking up or that has just moved is not there yet. It is waited for, and said.
     loop {
-        let days = db.clone();
-        let made = move || pg::keep_days(&mut days.connect()?, now_ms(), keep);
-        let Err(e) = tokio::task::spawn_blocking(made).await? else { break };
-        log(&format!("waiting for the database: {}", e.0));
+        let there = db.clone();
+        let look = move || {
+            pg::keep_days(&mut there.connect()?, now_ms(), keep)?;
+            there.hears()
+        };
+        match tokio::task::spawn_blocking(look).await? {
+            Ok(true) => break,
+            // It would take messages and tell nobody.
+            Ok(false) => return Err("the servers cannot hear each other through this address: it is the one of a pooler, and it has to be the direct one".into()),
+            Err(e) => log(&format!("waiting for the database: {}", e.0)),
+        }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
     for _ in 0..workers {
@@ -490,6 +580,55 @@ mod tests {
         {
             assert!(log_key(bad).is_err(), "{bad}");
         }
+    }
+
+    /// The server has one of these for each phone that is connected, used or not. Ten thousand of them are ten thousand times this.
+    #[test]
+    fn a_quiet_phone_costs_little() {
+        fn size<F: std::future::Future>(_: impl Fn(TcpStream, Arc<Shared>) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        let n = size(serve);
+        assert!(n <= 880, "{n} bytes: what is only needed for a moment goes in a box of its own");
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_gives_everything_in_order_and_closes() {
+        let hub = Hub::default();
+        let (me, other) = (DeviceId([1; 32]), DeviceId([2; 32]));
+        let push = |n: u64| Push::Group(GroupHead { group: GroupId([7; 32]), last_seq: n });
+        let (seat, mine) = hub.join(me);
+        let (_, second) = hub.join(me);
+        for n in 0..3 {
+            hub.tell(me, &push(n));
+            hub.tell(other, &push(9));
+        }
+        for n in 0..3 {
+            assert_eq!(mine.take().await, Some(push(n)));
+            assert_eq!(second.take().await, Some(push(n)));
+        }
+        // Somebody who was waiting is woken, and whoever stops waiting loses nothing.
+        let waits = tokio::spawn({
+            let mine = mine.clone();
+            async move { mine.take().await }
+        });
+        tokio::task::yield_now().await;
+        hub.tell(me, &push(3));
+        assert_eq!(waits.await.unwrap(), Some(push(3)));
+        assert_eq!(second.take().await, Some(push(3)));
+        assert!(tokio::time::timeout(Duration::from_millis(5), mine.take()).await.is_err());
+        hub.tell(me, &push(4));
+        assert_eq!(mine.take().await, Some(push(4)));
+        // The one that leaves is told that there is nothing more, and the other one goes on.
+        hub.leave(me, seat);
+        assert_eq!(mine.take().await, None);
+        assert_eq!(second.take().await, Some(push(4)));
+        // Whoever does not keep up is let go: nothing waits for them without end.
+        for n in 0..=Mailbox::MOST as u64 {
+            hub.tell(me, &push(n));
+        }
+        assert_eq!(second.take().await, None);
+        assert!(hub.here.lock().unwrap().get(&me).is_none_or(Vec::is_empty));
     }
 
     /// With sixty in each one, a group of more than fifty devices could not write: the database refused it all.

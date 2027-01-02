@@ -10,8 +10,8 @@ Que la gente de Ledger Chat se escriba sin XMTP: ni su red, ni su servidor, ni s
 La red de XMTP cierra el 1 de febrero de 2027. Nadie puede perder un chat por el camino.
 
 LEE ANTES, EN ESTE ORDEN
-README.md · docs/protocol/WIRE_SPEC.md · docs/wire/ATAQUES.md · docs/wire/DIA_DEL_PASO.md ·
-docs/DEPENDENCIAS.md. En Ledger-Chat: CLAUDE.md, que manda sobre este texto.
+README.md · docs/protocol/WIRE_SPEC.md · docs/wire/ATAQUES.md · docs/DEPENDENCIAS.md.
+En Ledger-Chat: CLAUDE.md, que manda sobre este texto, y docs/wire/DIA_DEL_PASO.md.
 
 TERMINADO SIGNIFICA, con una prueba enlazada para cada una
  1. Un iPhone y un Android de verdad se escriben en privado y en un grupo con este motor.
@@ -30,9 +30,9 @@ TRABAJO, EN ESTE ORDEN. Un PR por punto. No empieces uno sin cerrar el anterior.
     la app y no la da el servidor. La nota «log» se enseña con palabras claras. Primero el
     servidor con WIRE_LOG_KEY; después la app. Prueba: dos personas en la app compilada, y una
     con la llave equivocada, que no deja entrar a nadie y lo dice.
- C. La copia de prueba y los dos móviles (docs/wire/COPIA_DE_PRUEBA.md). Antes del 8 de enero.
- D. Lo que falta por atacar en la app: mensajes de control inventados (W16) y una prueba de
-    pago de otra persona, red o destinatario (W17).
+ C. La copia de prueba y los dos móviles (Ledger-Chat, docs/wire/COPIA_DE_PRUEBA.md). Antes del
+    8 de enero.
+ D. Hecho el 31 de diciembre en Ledger-Chat (#1084): W16, W17 y W22 atacados desde la app.
  E. El hueco del paso: lo que llegó por la red antigua sin abrir la app antes del cambio. O se
     recoge una última vez antes del 1 de febrero, o se avisa a cada persona con días.
  F. «Escribiendo», presencia y llamadas con su clave aparte (WIRE_SPEC §13). Si no llega a
@@ -85,6 +85,6 @@ Qué necesitas del operador, con el nombre exacto de cada cosa.
 | Día | Qué tiene que haber |
 |---|---|
 | 8 de enero | La copia de prueba en marcha: hace falta una semana sin perder un mensaje |
-| 15 de enero | La decisión de `docs/wire/DIA_DEL_PASO.md`. Con un «no», plan B |
+| 15 de enero | La decisión de `docs/wire/DIA_DEL_PASO.md`, en Ledger-Chat. Con un «no», plan B |
 | 26 de enero | Último día posible para el paso |
 | 1 de febrero | Cierra la red de XMTP. Desde aquí no hay vuelta atrás |

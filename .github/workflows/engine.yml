@@ -55,6 +55,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --release --locked --workspace --all-features --all-targets -- -D warnings
       - run: node ../scripts/wire/licenses.mjs --check
+      - run: node --test ../scripts/wire/look.test.mjs
       - run: cargo test --release --locked --workspace --all-features
       # The first seed changes with each run and is written in the summary: with it, the same run is made again.
       - name: Bad luck, in memory
@@ -66,7 +67,17 @@ jobs:
           cargo build --release --locked -p wire-sim --bin wire-sim --features postgres
           ./target/release/wire-sim ${{ github.run_number }}0000 200 700 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Two servers, and one of them dies
-        run: ./kill-a-server.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          ./kill-a-server.sh | tee -a "$GITHUB_STEP_SUMMARY"
+          ./kill-a-server.sh 40 60 250 TERM | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The address of a pooler, by mistake
+        run: |
+          sudo apt-get update > /dev/null
+          sudo apt-get install -y --no-install-recommends pgbouncer > /dev/null
+          sudo systemctl stop pgbouncer
+          ./behind-a-pooler.sh | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: What a quiet phone costs
+        run: ./how-much-memory.sh | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Somebody with bad intentions
         run: ./attack-the-server.sh | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Somebody reads the whole log of accounts
@@ -80,6 +91,11 @@ jobs:
           docker run --rm --network host -v "$PWD/../infra/wire:/w:ro" -e FROM="$WIRE_DATABASE_URL" \
             -e INTO='host=127.0.0.1 user=postgres password=wire dbname=wire_copy' postgres:17 bash /w/restore-drill.sh | tee -a "$GITHUB_STEP_SUMMARY"
           psql "${WIRE_DATABASE_URL/dbname=wire/dbname=wire_copy}" -v ON_ERROR_STOP=1 -qf ../infra/wire/after-restore.sql
+          # And the copy of a server from before there was a log of accounts.
+          psql "$WIRE_DATABASE_URL" -qc 'CREATE DATABASE wire_before'
+          before="${WIRE_DATABASE_URL/dbname=wire/dbname=wire_before}"
+          psql "$before" -v ON_ERROR_STOP=1 -qf crates/wire-server/src/schema.sql -c 'DROP TABLE account_log, log_entry, log_run, log_node'
+          psql "$before" -v ON_ERROR_STOP=1 -qf ../infra/wire/after-restore.sql
 
   alone:
     name: Without anybody else
@@ -103,7 +119,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: docker build -f ../infra/wire/Dockerfile -t wire-server .
+      # As Railway does it, from the root; and as Ledger-Chat does it, from engine/.
+      - run: docker build -f infra/wire/Dockerfile -t wire-server .
+        working-directory: .
+      - run: docker build -f ../infra/wire/Dockerfile -t from-engine .
+      - name: The same program from both
+        run: |
+          for i in wire-server from-engine; do docker create --name "$i" "$i" > /dev/null; docker cp "$i:/wire-server" "$RUNNER_TEMP/$i"; docker rm "$i" > /dev/null; done
+          sha256sum "$RUNNER_TEMP/wire-server" "$RUNNER_TEMP/from-engine"; cmp "$RUNNER_TEMP/wire-server" "$RUNNER_TEMP/from-engine"
       # Without a database, without keys or with half a key, it does not open: it stops and says why.
       - run: |
           set +e
@@ -117,6 +140,21 @@ jobs:
       - run: |
           docker run --network none -e WIRE_TOKEN_KEYS="$(node -e 'import("../scripts/wire/new-key.mjs").then(async (m) => console.log(JSON.stringify((await m.newKey()).open)))')" -e WIRE_DATABASE_CA=system -e WIRE_DATABASE_URL='postgres://a:b@db.invalid/c' --name waits -d wire-server
           sleep 3; docker logs waits | tee /dev/stderr | grep 'waiting for the database'; docker rm -f waits
+
+      # With the variables of infra/wire/README.md: it says that it is well on the port that Railway asks, people come in by the other one,
+      # and when it is told to close it does, before Railway gets tired of waiting.
+      - name: As on Railway
+        run: |
+          docker network create railway
+          docker run -d --name db --network railway -e POSTGRES_PASSWORD=wire postgres:18
+          keys=$(node -e 'import("../scripts/wire/new-key.mjs").then(async (m) => console.log(JSON.stringify((await m.newKey()).open)))')
+          docker run -d --name server --network railway -p 127.0.0.1:9464:9464 -p 127.0.0.1:8080:8080 -e PORT=9464 -e WIRE_TOKEN_KEYS="$keys" \
+            -e WIRE_LOG_KEY="$(printf '2a%.0s' {1..32})" -e WIRE_DATABASE_URL='postgresql://postgres:wire@db:5432/postgres?sslmode=disable' wire-server
+          for _ in $(seq 60); do curl -fsS http://127.0.0.1:9464/ > "$RUNNER_TEMP/well" 2> /dev/null && break; sleep 1; done
+          grep wire_connected_devices "$RUNNER_TEMP/well" || { docker logs server; exit 1; }
+          node ../scripts/wire/look.mjs ws://127.0.0.1:8080/
+          docker stop -t 10 server; docker logs server
+          [ "$(docker inspect -f '{{.State.ExitCode}}' server)" = 0 ]
 
   # Takes the protections away one at a time. If nobody notices, nobody is looking.
   mutants:

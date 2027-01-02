@@ -45,5 +45,9 @@ fn the_way_to_the_database_is_closed_unless_it_is_said() {
     assert!(!new(&at("?sslmode=disable"), Some(good)));
     // Through a pooler the notices between servers are lost, and nothing would say so.
     assert!(!new("postgres://wire:x@pgbouncer.abc.flympg.net/wire", Some(good)));
+    for pooler in ["pgbouncer.railway.internal", "PgBouncer.railway.internal", "pgbouncer-2.railway.internal"] {
+        assert!(!new(&format!("postgres://wire:x@{pooler}/wire?sslmode=disable"), None), "{pooler}");
+    }
+    assert!(new("postgres://wire:x@wire-postgres.railway.internal/wire?sslmode=disable", None));
     assert!(new("postgres://wire:x@direct.abc.flympg.net/wire", Some(good)));
 }

@@ -1,0 +1,7 @@
+.git
+.github
+docs
+engine/target
+engine/browser
+engine/spike
+**/node_modules

@@ -1,0 +1,5 @@
+# How the message server gives back the memory that it no longer uses (crates/wire-server/src/main.rs). It is read when jemalloc is built and
+# stays in the program. Two seconds, and not ten, until what is free goes back; a thread of its own does it, also when nobody asks for
+# anything; and two places to ask from, not four for each processor. Measured with ./how-much-memory.sh.
+[env]
+JEMALLOC_SYS_WITH_MALLOC_CONF = "background_thread:true,dirty_decay_ms:2000,muzzy_decay_ms:0,narenas:2"

@@ -4,6 +4,10 @@
 //!
 //! `{"do": "open", "c": 1}`, `{"do": "bytes", "c": 1, "bytes": "…"}`, `{"do": "close", "c": 1}`. Each answers with a line:
 //! what has to be sent, `[[c, "…"], …]`, or `null` where a connection ends.
+//!
+//! `{"do": "copy"}` keeps how everything is, and `{"do": "restore"}` puts it back as an operator does. `{"do": "lie"}` puts it back
+//! and says nothing: a server that hides what has happened since. With `log` as its first argument it has a log of accounts,
+//! signed with the key of the simulator.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use serde_json::{json, Value};
@@ -14,7 +18,9 @@ use wire_server::{mem::MemDb, Service};
 use wire_types::*;
 
 fn main() {
-    let (service, mut db) = (Service::default(), MemDb::default());
+    let log = std::env::args().nth(1).as_deref() == Some("log");
+    let service = if log { Service::with_log(wire_sim::log_key()) } else { Service::default() };
+    let mut db = MemDb::default();
     let mut copy = db.clone();
     let mut who: BTreeMap<u64, Option<DeviceId>> = BTreeMap::new();
     let clock = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
@@ -39,6 +45,7 @@ fn main() {
                 db.after_restore();
                 out.extend(std::mem::take(&mut who).into_keys().map(|c| (c, None)));
             }
+            "lie" => db = copy.clone(),
             _ => {
                 let hex = q["bytes"].as_str().unwrap();
                 let bytes: Vec<u8> =

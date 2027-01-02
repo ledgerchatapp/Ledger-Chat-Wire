@@ -73,7 +73,11 @@ impl Database {
             .keepalives_idle(Duration::from_secs(30))
             .keepalives_interval(Duration::from_secs(10))
             .keepalives_retries(3);
-        if at.get_hosts().iter().any(|h| matches!(h, Host::Tcp(name) if name.starts_with("pgbouncer."))) {
+        if at
+            .get_hosts()
+            .iter()
+            .any(|h| matches!(h, Host::Tcp(name) if name.to_ascii_lowercase().starts_with("pgbouncer")))
+        {
             return Err(
                 "that is the address of a pooler, where the notices between servers are lost: the direct one".into()
             );
@@ -115,6 +119,25 @@ impl Database {
             Some(tls) => self.at.connect(tls.clone()),
         };
         ready(c.map_err(|e| StoreError(why(&e)))?)
+    }
+    /// Whether one connection hears what another one says. Everything that arrives for somebody who is connected depends on it, and
+    /// through a pooler it is lost without an error: messages would be kept, and nobody told. A pooler can have any name, so it is
+    /// tried and not guessed.
+    pub fn hears(&self) -> Stored<bool> {
+        use fallible_iterator::FallibleIterator;
+        let (mut one, mut other) = (self.connect()?, self.connect()?);
+        // A word of its own: another server may be starting at the same time.
+        let word: String = other.query_one("SELECT gen_random_uuid()::text", &[])?.try_get(0)?;
+        one.batch_execute("LISTEN wire_hears")?;
+        other.execute("SELECT pg_notify('wire_hears', $1)", &[&word])?;
+        let mut all = one.notifications();
+        let mut all = all.timeout_iter(Duration::from_secs(5));
+        while let Some(n) = all.next()? {
+            if n.payload() == word {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

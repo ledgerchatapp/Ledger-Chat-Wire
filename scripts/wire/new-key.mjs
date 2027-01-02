@@ -5,7 +5,7 @@
  *   private.jwk.json  the value of WIRE_JWT_PRIVATE_JWK, in the web app
  *   public.jwks.json  the value of WIRE_TOKEN_KEYS, in the message server. With a second argument, the public.jwks.json
  *                     that is in use, it carries both keys: that is how one is changed for another without a cut.
- * It prints neither of them. It needs nothing but Node.js: scripts/wire/deploy.mjs runs it before anything is installed.
+ * It prints neither of them. It needs nothing but Node.js: scripts/wire/deploy.mjs, in Ledger-Chat, runs it before anything is installed.
  */
 import { generateKeyPairSync } from 'node:crypto';
 import fs from 'node:fs';

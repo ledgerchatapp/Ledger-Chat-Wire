@@ -1,10 +1,10 @@
 # Lo que se ha intentado contra nuestro motor
 
-Son los 22 ataques de la parte 9 de `docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md`, en el repositorio Ledger-Chat. Cada fila dice qué prueba lo intenta. Es una revisión nuestra: no sustituye a la de alguien de fuera. Al 31 de diciembre de 2026.
+Son los 22 ataques de la parte 9 de `docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md`, en [Ledger-Chat](https://github.com/ledgerchatapp/Ledger-Chat). Cada fila dice qué prueba lo intenta; las que empiezan por `test/` están en ese repositorio, con la app. Es una revisión nuestra: no sustituye a la de alguien de fuera. Al 1 de enero de 2027. **Esta es la única lista:** en Ledger-Chat solo hay un enlace a ella.
 
-**De un vistazo:** 18 intentados y sin abrir, 3 a medias y 1 sin probar. Con estos cuatro, y sin móviles de verdad, la puerta del 15 de enero **no está cumplida**.
+**De un vistazo:** los 22 están intentados: 20 aguantan en el motor y 2 se quedan a medias (W7 y W19). Con esos dos, con el W3 sin encender, sin móviles de verdad y sin nadie de fuera que lo haya leído, la puerta del 15 de enero **no está cumplida**.
 
-**El W3 aguanta en el motor, y la app aún no lo usa.** Tiene que llevar la llave pública del registro de cuentas (`trustLog`). Hasta entonces, para la gente seguiría a medias.
+**El W3 aguanta en el motor, y la app aún no lo usa.** Tiene que llevar la llave pública del registro de cuentas (`trustLog`). Hasta entonces, para la gente sigue a medias.
 
 | # | Ataque | Estado | Dónde se prueba |
 |---|---|---|---|
@@ -23,13 +23,13 @@ Son los 22 ataques de la parte 9 de `docs/plan/PROMPT_MOTOR_PROPIO_2026-12-27.md
 | W13 | Copiar los ficheros del navegador | Aguanta. Quien se lleva el perfil entero, desbloqueado, sí puede leer, y la especificación lo dice (§11) | `engine/spike/store-run.mjs`, `test/wire/page` |
 | W14 | Volver a una copia vieja del dispositivo | Aguanta | `an_old_copy_of_the_database_is_noticed` |
 | W15 | Dos ventanas a la vez | Aguanta | `test/wire/tabs.test.ts` |
-| W16 | Mensajes de control inventados | **A medias.** Los del motor no hacen nada ni se ven. Los de la app (`__…__`, `hl.*`) no se han probado sobre él | `made_up_messages_of_the_engine_are_nothing` |
-| W17 | Una prueba G7 de otra persona | **Sin probar con este motor** | |
+| W16 | Mensajes de control inventados | **Aguanta desde el 31 de diciembre.** Abrió dos fallos de la app, con cualquier motor (abajo). Los del propio motor no hacen nada ni se ven | `test/wire/attacks.test.ts`, `test/unit/chat/words.test.ts`, `made_up_messages_of_the_engine_are_nothing` |
+| W17 | Una prueba G7 de otra persona, de otra red o para otro | Aguanta, con las claves y la firma de Aztec | `test/wire/attacks.test.ts` |
 | W18 | Buscar a alguien en los registros | Aguanta | `the_log_says_who` |
 | W19 | Deducir por tiempos y tamaños | **A medias.** Está escrito qué se deduce (§8). No se tapa | |
-| W20 | Una pieza cambiada | Aguanta: versiones exactas, `cargo deny` y dos compilaciones que tienen que salir iguales | `.github/workflows/wire-engine.yml` |
+| W20 | Una pieza cambiada | Aguanta: versiones exactas, `cargo deny` y dos compilaciones que tienen que salir iguales | `.github/workflows/engine.yml`, `wire-engine.yml` |
 | W21 | El reloj del móvil un año mal | Aguanta desde hoy | `a_clock_that_is_wrong_by_a_year_does_not_leave_anybody_without_messages` |
-| W22 | Tirar la web | Aguanta. Sin web y con los permisos caducados, quien estaba dentro sigue escribiendo, y nadie entra con un permiso caducado. Por diseño dura entre doce y catorce horas; esas horas no se han esperado | `the_web_app_is_down` |
+| W22 | Tirar la web | **Aguanta un rato, y está medido.** Quien no pierde la conexión sigue hasta que el servidor la renueva, entre doce y catorce horas. Quien la pierde vuelve durante los diez minutos de su permiso; antes no volvía. Después, lo escrito espera y sale una vez. Abrir la app de cero con la web caída: sin probar | `test/wire/attacks.test.ts`, `test/unit/wire/held-token.test.ts`, `the_web_app_is_down` |
 
 Además, de la auditoría: la base de datos que se corta o no deja escribir (V-24), cuarenta conexiones de una persona (V-18), una página ajena (V-06), el chat de otros (V-05) y un dispositivo retirado mientras está conectado (V-04).
 
@@ -40,7 +40,9 @@ Nadie usaba todavía el servidor. Todo está cerrado, con su prueba.
 - **Un dispositivo robado y expulsado podía volver a un chat nuevo.** Si el servidor estaba de acuerdo con el ladrón, daba las claves de ese aparato a quien escribía a esa persona por primera vez. La prueba lo consigue sin el registro y no con él (31-dic-2026). Ya estaba escrito como «a medias»; ahora hay una prueba que lo hace.
 - **Al cerrar eso apareció otra puerta.** El mismo aparato podía entrar solo en el chat y recibir lo que se escribiera antes de que nadie mirase el registro. Ahora los mensajes esperan (`a_device_that_was_taken_out_and_comes_in_by_itself_reads_nothing`).
 - **Y si la app se cerraba en mal momento, dejaban de esperar.** Entre apuntar «ya está comprobado» y apuntar quién está fuera había un instante. Ahora lo primero es lo último que se escribe (`dying_while_it_learns_who_is_out_lets_nobody_read`).
-
+- **Una petición de cobro podía cambiar de cantidad después de vista** (W16, 31-dic-2026, también en producción). De una edición solo se miraba de quién era y cuándo, y no qué cambiaba. Quien pedía 10 cUSDC podía convertir esa misma tarjeta en una de 100. El tope por pago, la pantalla de confirmación y la prueba G7 seguían en su sitio. También podía un «hola» volverse una señal y desaparecer sin la línea de «mensaje eliminado». Ahora solo se editan palabras, y solo en palabras (`lib/chat/words.ts`).
+- **Mensajes normales que no llegaban a verse** (W16, 31-dic-2026, también en producción). La app buscaba textos de la red en medio de cualquier frase: «the old Telegram group is inactive», «I moved from Cursor» o «our API returns addedInboxes» se tiraban. Ahora se mira el mensaje entero.
+- **Con la web caída, un cambio de wifi a datos dejaba sin chat** (W22, 31-dic-2026). Cada conexión pedía un permiso nuevo a la web, y se tiraba el que aún valía. La web sigue decidiendo: su «no» se obedece al momento. Una web que se queda colgada tampoco lo para ya: se la espera diez segundos.
 - **Sesenta conexiones sin cuenta le hacían gastar 1,3 GB**, y la máquina de Fly tiene 512 MB. Ahora, nada: hasta que alguien dice quién es, solo puede mandar 24 KB.
 - **Una sola persona podía hacer lo mismo** mandando a medias (1,7 GB), sin recoger lo que pedía (351 MB), abriendo 400 conexiones o pidiendo sin parar.
 - **Un grupo de más de 51 dispositivos no podía escribir.** El aviso entre las dos máquinas no cabía en lo que admite PostgreSQL, que rechazaba todo. El simulador no lo veía: sus grupos son pequeños.
@@ -55,6 +57,13 @@ Nadie usaba todavía el servidor. Todo está cerrado, con su prueba.
 ```bash
 cd engine
 WIRE_DATABASE_URL="host=127.0.0.1 user=postgres password=wire dbname=wire sslmode=disable" ./attack-the-server.sh
+```
+
+Los tres de la app (W16, W17 y W22), desde Ledger-Chat:
+
+```bash
+scripts/wire/source.sh && cd wire/engine && cargo build --release -p wire-app --features host && cargo build --release -p wire-sim --features door && cd ../..
+npx vitest run test/wire/attacks.test.ts
 ```
 
 También en cada cambio del motor, en GitHub: «Rules, attacks and simulations».
